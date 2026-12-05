@@ -1,0 +1,6 @@
+{
+  "name": "OzzyLive — Traduction Audio & Sous-titres",
+  "description": "Application mobile de traduction audio en temps réel, sous-titrage automatique en direct et animation photo-vidéo par jboy Ozzy.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -23,6 +23,7 @@ import {
   FolderOpen,
   MonitorSpeaker,
   MessageCircle,
+  Headphones,
 } from "lucide-react";
 import { DialogueMessage, SavedSession } from "../types";
 import {
@@ -92,6 +93,11 @@ export const DialogueTranslatorView: React.FC<DialogueTranslatorViewProps> = ({
   const [textDraft, setTextDraft] = useState<string>("");
 
   const [recordingFor, setRecordingFor] = useState<"A" | "B" | null>(null);
+  const [bgListenStatus, setBgListenStatus] = useState<{
+    phase: "waiting" | "capturing";
+    elapsedSec: number;
+    level: number;
+  } | null>(null);
   const [isProcessing, setIsProcessing] = useState<boolean>(false);
   const [processingLabel, setProcessingLabel] = useState<string>("");
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -108,12 +114,32 @@ export const DialogueTranslatorView: React.FC<DialogueTranslatorViewProps> = ({
   const offlineDictationRef = useRef<OfflineDictationController | null>(null);
   const chunksRef = useRef<Blob[]>([]);
   const recordStartRef = useRef<number>(0);
+  const bgListenCtxRef = useRef<AudioContext | null>(null);
+  const bgListenIntervalRef = useRef<number | null>(null);
+  const bgListenStreamRef = useRef<MediaStream | null>(null);
+  const bgListenAbortRef = useRef<boolean>(false);
   const processAudioRef = useRef<
     ((sender: "A" | "B", blob: Blob, fileName: string) => Promise<void>) | null
   >(null);
 
   const isOnline = useOnlineStatus();
   const bgAudio = useBackgroundAudio();
+
+  const cleanupBgListenResources = () => {
+    if (bgListenIntervalRef.current !== null) {
+      window.clearInterval(bgListenIntervalRef.current);
+      bgListenIntervalRef.current = null;
+    }
+    if (bgListenCtxRef.current && bgListenCtxRef.current.state !== "closed") {
+      void bgListenCtxRef.current.close().catch(() => {});
+    }
+    bgListenCtxRef.current = null;
+    if (bgListenStreamRef.current) {
+      bgListenStreamRef.current.getTracks().forEach((t) => t.stop());
+      bgListenStreamRef.current = null;
+    }
+    setBgListenStatus(null);
+  };
 
   useEffect(() => {
     let mounted = true;
@@ -124,6 +150,7 @@ export const DialogueTranslatorView: React.FC<DialogueTranslatorViewProps> = ({
     });
     return () => {
       mounted = false;
+      cleanupBgListenResources();
     };
   }, []);
 
@@ -371,7 +398,220 @@ export const DialogueTranslatorView: React.FC<DialogueTranslatorViewProps> = ({
     }
   };
 
+  const stopBackgroundListen = (shouldTranslate = true) => {
+    bgListenAbortRef.current = !shouldTranslate;
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
+      mediaRecorderRef.current.stop();
+    } else {
+      cleanupBgListenResources();
+    }
+  };
+
+  const startFacebookBackgroundListen = async (sender: "A" | "B" = "B") => {
+    if (bgListenStatus !== null) {
+      stopBackgroundListen(true);
+      return;
+    }
+
+    if (!isOnline) {
+      setErrorMsg(
+        "L'écoute automatique Facebook nécessite une connexion Internet pour transcrire et traduire le vocal."
+      );
+      return;
+    }
+
+    if (recordingFor !== null) {
+      if (offlineDictationRef.current) {
+        offlineDictationRef.current.stop();
+        offlineDictationRef.current = null;
+      } else if (
+        mediaRecorderRef.current &&
+        mediaRecorderRef.current.state !== "inactive"
+      ) {
+        mediaRecorderRef.current.stop();
+      }
+      setRecordingFor(null);
+    }
+
+    setImportModalSender(null);
+    setErrorMsg(null);
+    bgListenAbortRef.current = false;
+
+    try {
+      // Disable echo cancellation & noise suppression so the mic can hear Facebook speaker playback cleanly
+      let stream: MediaStream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: false,
+            noiseSuppression: false,
+            autoGainControl: true,
+          },
+        });
+      } catch {
+        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      }
+      bgListenStreamRef.current = stream;
+
+      const mimeType = MediaRecorder.isTypeSupported("audio/webm")
+        ? "audio/webm"
+        : MediaRecorder.isTypeSupported("audio/mp4")
+        ? "audio/mp4"
+        : "";
+      const recorder = mimeType
+        ? new MediaRecorder(stream, { mimeType })
+        : new MediaRecorder(stream);
+
+      chunksRef.current = [];
+      const startedAt = Date.now();
+      let speechDetected = false;
+      let consecutiveVoiceTicks = 0;
+      let lastVoiceAt = startedAt;
+      let stoppedByWaitTimeout = false;
+      let interruptedByOs = false;
+
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext })
+          .webkitAudioContext;
+      const audioCtx = AudioCtx ? new AudioCtx() : null;
+      if (audioCtx) {
+        bgListenCtxRef.current = audioCtx;
+        if (audioCtx.state === "suspended") {
+          void audioCtx.resume().catch(() => {});
+        }
+      }
+      const analyser = audioCtx ? audioCtx.createAnalyser() : null;
+      if (audioCtx && analyser) {
+        analyser.fftSize = 512;
+        const source = audioCtx.createMediaStreamSource(stream);
+        source.connect(analyser);
+      }
+      const dataArr = analyser
+        ? new Uint8Array(new ArrayBuffer(analyser.frequencyBinCount))
+        : null;
+
+      const primaryTrack = stream.getAudioTracks()[0];
+      if (primaryTrack) {
+        primaryTrack.onended = () => {
+          if (!bgListenAbortRef.current && recorder.state !== "inactive") {
+            interruptedByOs = true;
+            recorder.stop();
+          }
+        };
+      }
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data.size > 0) chunksRef.current.push(ev.data);
+      };
+
+      recorder.onstop = () => {
+        const finalType = recorder.mimeType || mimeType || "audio/webm";
+        const recordedChunks = [...chunksRef.current];
+        cleanupBgListenResources();
+
+        if (bgListenAbortRef.current) {
+          return;
+        }
+        if (stoppedByWaitTimeout) {
+          setErrorMsg(
+            "Aucun vocal détecté pendant 20 secondes. Lancez le vocal Facebook juste après avoir activé l'écoute, ou utilisez l'écran partagé."
+          );
+          return;
+        }
+
+        const blob = new Blob(recordedChunks, { type: finalType });
+        if (interruptedByOs && (!speechDetected || blob.size < 500)) {
+          setErrorMsg(
+            "Le système a suspendu le micro en quittant OzzyLive (fréquent sur iPhone/iOS). Utilisez l'écran partagé Android ou écoutez depuis un autre appareil."
+          );
+          return;
+        }
+        if (blob.size < 400) {
+          setErrorMsg(
+            "Audio capturé trop court. Rejouez le vocal Facebook sur haut-parleur puis réessayez."
+          );
+          return;
+        }
+
+        void processAudioForSender(
+          sender,
+          blob,
+          `facebook-ecoute-${Date.now()}.webm`
+        );
+      };
+
+      mediaRecorderRef.current = recorder;
+      recorder.start(250);
+      setBgListenStatus({ phase: "waiting", elapsedSec: 0, level: 0 });
+
+      bgListenIntervalRef.current = window.setInterval(() => {
+        if (recorder.state === "inactive") return;
+
+        let rms = 0;
+        if (analyser && dataArr) {
+          analyser.getByteTimeDomainData(dataArr);
+          let sumSq = 0;
+          for (let i = 0; i < dataArr.length; i++) {
+            const centered = (dataArr[i] - 128) / 128;
+            sumSq += centered * centered;
+          }
+          rms = Math.sqrt(sumSq / dataArr.length);
+        }
+
+        const now = Date.now();
+        const elapsedSec = Math.floor((now - startedAt) / 1000);
+        const level = Math.min(100, Math.round(rms * 420));
+
+        if (rms >= 0.022) {
+          consecutiveVoiceTicks += 1;
+          lastVoiceAt = now;
+          if (!speechDetected && consecutiveVoiceTicks >= 2) {
+            speechDetected = true;
+          }
+        } else {
+          consecutiveVoiceTicks = 0;
+        }
+
+        if (!speechDetected && now - startedAt >= 20000) {
+          stoppedByWaitTimeout = true;
+          recorder.stop();
+          return;
+        }
+
+        if (
+          speechDetected &&
+          now - lastVoiceAt >= 2600 &&
+          now - startedAt >= 2000
+        ) {
+          recorder.stop();
+          return;
+        }
+
+        if (now - startedAt >= 60000) {
+          recorder.stop();
+          return;
+        }
+
+        setBgListenStatus({
+          phase: speechDetected ? "capturing" : "waiting",
+          elapsedSec,
+          level,
+        });
+      }, 150);
+    } catch {
+      cleanupBgListenResources();
+      setErrorMsg(
+        "Microphone indisponible ou non autorisé pour l'écoute en arrière-plan."
+      );
+    }
+  };
+
   const handleToggleRecord = async (sender: "A" | "B") => {
+    if (bgListenStatus !== null) {
+      stopBackgroundListen(false);
+    }
+
     if (recordingFor === sender) {
       if (offlineDictationRef.current) {
         offlineDictationRef.current.stop();
@@ -430,7 +670,23 @@ export const DialogueTranslatorView: React.FC<DialogueTranslatorViewProps> = ({
 
     try {
       setErrorMsg(null);
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      let stream: MediaStream;
+      if (sender === "B") {
+        // Speaker capture from Facebook needs echo cancellation disabled
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({
+            audio: {
+              echoCancellation: false,
+              noiseSuppression: false,
+              autoGainControl: true,
+            },
+          });
+        } catch {
+          stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        }
+      } else {
+        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      }
       const mimeType = MediaRecorder.isTypeSupported("audio/webm")
         ? "audio/webm"
         : "audio/mp4";
@@ -925,6 +1181,28 @@ export const DialogueTranslatorView: React.FC<DialogueTranslatorViewProps> = ({
                       </>
                     )}
                   </button>
+                  <button
+                    type="button"
+                    disabled={isProcessing}
+                    onClick={() => void startFacebookBackgroundListen("B")}
+                    className={`col-span-2 min-h-[42px] px-3 py-2 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors disabled:opacity-50 ${
+                      bgListenStatus !== null
+                        ? "bg-emerald-600 hover:bg-emerald-700 text-white"
+                        : "border border-emerald-200 dark:border-emerald-900/70 bg-emerald-50/80 dark:bg-emerald-950/35 text-emerald-800 dark:text-emerald-200 hover:bg-emerald-100 dark:hover:bg-emerald-950/60"
+                    }`}
+                  >
+                    {bgListenStatus !== null ? (
+                      <>
+                        <Square className="w-3.5 h-3.5 fill-current shrink-0" />
+                        <span>Traduire le vocal écouté</span>
+                      </>
+                    ) : (
+                      <>
+                        <Headphones className="w-4 h-4 shrink-0" />
+                        <span>Écoute Facebook auto (arrière-plan)</span>
+                      </>
+                    )}
+                  </button>
                 </div>
               </div>
 
@@ -975,6 +1253,53 @@ export const DialogueTranslatorView: React.FC<DialogueTranslatorViewProps> = ({
               label="Voix des traductions audio (Pays · Fille / Garçon)"
             />
           </section>
+
+          {/* Background Facebook Auto-Listen Live Status Banner */}
+          {bgListenStatus && (
+            <div className="bg-emerald-950 text-white rounded-2xl border border-emerald-800 px-4 py-3.5 flex flex-wrap items-center justify-between gap-3">
+              <div className="min-w-0 flex-1 space-y-1.5">
+                <div className="flex items-center gap-2 text-xs font-semibold text-emerald-300">
+                  <Headphones className="w-4 h-4 shrink-0" />
+                  <span>
+                    {bgListenStatus.phase === "waiting"
+                      ? `En attente du vocal Facebook (${formatDuration(
+                          bgListenStatus.elapsedSec
+                        )})`
+                      : `Vocal Facebook détecté — arrêt auto à la fin (${formatDuration(
+                          bgListenStatus.elapsedSec
+                        )})`}
+                  </span>
+                </div>
+                <p className="text-xs text-emerald-100/90">
+                  {bgListenStatus.phase === "waiting"
+                    ? "Basculez sur Facebook Messenger et lancez la lecture du vocal sur haut-parleur."
+                    : "Écoute en cours… Dès que le vocal se termine, la traduction démarre."}
+                </p>
+                <div className="w-full max-w-xs h-1.5 rounded-full bg-emerald-900 overflow-hidden">
+                  <div
+                    className="h-full bg-emerald-400 transition-all duration-150"
+                    style={{ width: `${Math.max(4, bgListenStatus.level)}%` }}
+                  />
+                </div>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => stopBackgroundListen(true)}
+                  className="min-h-[38px] px-3 rounded-xl bg-emerald-500 hover:bg-emerald-600 text-slate-950 text-xs font-semibold whitespace-nowrap"
+                >
+                  Traduire maintenant
+                </button>
+                <button
+                  type="button"
+                  onClick={() => stopBackgroundListen(false)}
+                  className="min-h-[38px] px-3 rounded-xl bg-white/10 hover:bg-white/20 text-white text-xs font-medium whitespace-nowrap"
+                >
+                  Annuler
+                </button>
+              </div>
+            </div>
+          )}
 
           {/* Processing Indicator */}
           {isProcessing && (
@@ -1560,16 +1885,28 @@ export const DialogueTranslatorView: React.FC<DialogueTranslatorViewProps> = ({
                 </p>
               </div>
 
-              {/* Method 2: Capture live playing audio (Facebook Messenger / WhatsApp) */}
-              <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/70 p-3.5 space-y-2.5">
+              {/* Method 2: Background auto-listen & capture for Facebook Messenger */}
+              <div className="rounded-xl border border-blue-200 dark:border-blue-900/60 bg-blue-50/50 dark:bg-blue-950/25 p-3.5 space-y-2.5">
                 <div className="flex items-center gap-2 text-xs sm:text-sm font-semibold text-slate-900 dark:text-white">
-                  <Mic className="w-4 h-4 shrink-0 text-blue-600 dark:text-blue-400" />
-                  <span>2. Depuis Facebook Messenger (ou autre téléphone)</span>
+                  <Headphones className="w-4 h-4 shrink-0 text-blue-600 dark:text-blue-400" />
+                  <span>2. Depuis Facebook Messenger — Écoute automatique</span>
                 </div>
                 <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
-                  Facebook Messenger ne permet pas de télécharger les vocaux en fichier. Lancez la capture ci-dessous, puis faites jouer le vocal sur haut-parleur (ou depuis l&apos;onglet Messenger Web).
+                  Activez l&apos;écoute auto puis basculez sur Facebook et lancez le vocal sur haut-parleur : OzzyLive détecte la fin du message et le traduit automatiquement.
                 </p>
-                <div className="flex flex-col sm:flex-row gap-2">
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                  Astuce : fonctionne sur Android (PWA installée ou écran partagé) et ordinateur. Sur iPhone/iOS, Apple coupe le micro dès qu&apos;on quitte l&apos;appli (utilisez un second appareil ou Messenger Web).
+                </p>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void startFacebookBackgroundListen(importModalSender)}
+                    className="sm:col-span-2 min-h-[42px] px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold flex items-center justify-center gap-2 whitespace-nowrap"
+                  >
+                    <Headphones className="w-4 h-4 shrink-0" />
+                    <span>Écoute auto arrière-plan</span>
+                  </button>
+
                   <button
                     type="button"
                     onClick={() => {
@@ -1577,10 +1914,15 @@ export const DialogueTranslatorView: React.FC<DialogueTranslatorViewProps> = ({
                       setImportModalSender(null);
                       void handleToggleRecord(target);
                     }}
-                    className="flex-1 min-h-[42px] px-3 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold flex items-center justify-center gap-2"
+                    className={`${
+                      typeof navigator !== "undefined" &&
+                      Boolean(navigator.mediaDevices?.getDisplayMedia)
+                        ? ""
+                        : "sm:col-span-2"
+                    } min-h-[42px] px-3 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold flex items-center justify-center gap-2 whitespace-nowrap`}
                   >
                     <Mic className="w-4 h-4 shrink-0" />
-                    <span>Capter au micro maintenant</span>
+                    <span>Capter micro (manuel)</span>
                   </button>
 
                   {typeof navigator !== "undefined" &&
@@ -1588,10 +1930,10 @@ export const DialogueTranslatorView: React.FC<DialogueTranslatorViewProps> = ({
                       <button
                         type="button"
                         onClick={() => void handleCaptureTabAudio(importModalSender)}
-                        className="flex-1 min-h-[42px] px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-700 text-xs font-semibold flex items-center justify-center gap-2"
+                        className="min-h-[42px] px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-700 text-xs font-semibold flex items-center justify-center gap-2 whitespace-nowrap"
                       >
                         <MonitorSpeaker className="w-4 h-4 shrink-0" />
-                        <span>Audio d&apos;onglet / écran</span>
+                        <span>Audio d&apos;onglet</span>
                       </button>
                     )}
                 </div>

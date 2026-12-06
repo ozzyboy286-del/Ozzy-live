@@ -46,10 +46,7 @@ import {
 } from "../utils/offlineStore";
 import {
   OFFLINE_PHRASEBOOK,
-  OfflineDictationController,
-  isDeviceDictationSupported,
   speakWithDeviceVoice,
-  startOfflineDictation,
   translateOffline,
 } from "../utils/offlineTranslator";
 import { useOnlineStatus } from "../hooks/useOnlineStatus";
@@ -91,6 +88,9 @@ export const DialogueTranslatorView: React.FC<DialogueTranslatorViewProps> = ({
   const [messages, setMessages] = useState<DialogueMessage[]>([]);
   const [activeInputSender, setActiveInputSender] = useState<"A" | "B">("B");
   const [textDraft, setTextDraft] = useState<string>("");
+  const [liveDraftTranslation, setLiveDraftTranslation] = useState<string>("");
+  const [isTranslatingDraft, setIsTranslatingDraft] = useState<boolean>(false);
+  const [liveCopied, setLiveCopied] = useState<boolean>(false);
 
   const [recordingFor, setRecordingFor] = useState<"A" | "B" | null>(null);
   const [bgListenStatus, setBgListenStatus] = useState<{
@@ -111,9 +111,9 @@ export const DialogueTranslatorView: React.FC<DialogueTranslatorViewProps> = ({
   const anyFileInputARef = useRef<HTMLInputElement | null>(null);
   const anyFileInputBRef = useRef<HTMLInputElement | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
-  const offlineDictationRef = useRef<OfflineDictationController | null>(null);
   const chunksRef = useRef<Blob[]>([]);
   const recordStartRef = useRef<number>(0);
+  const liveDraftCacheRef = useRef<Map<string, string>>(new Map());
   const bgListenCtxRef = useRef<AudioContext | null>(null);
   const bgListenIntervalRef = useRef<number | null>(null);
   const bgListenStreamRef = useRef<MediaStream | null>(null);
@@ -153,6 +153,82 @@ export const DialogueTranslatorView: React.FC<DialogueTranslatorViewProps> = ({
       cleanupBgListenResources();
     };
   }, []);
+
+  // Google Translate-style live typing translation as user writes
+  useEffect(() => {
+    const clean = textDraft.trim();
+    if (!clean) {
+      setLiveDraftTranslation("");
+      setIsTranslatingDraft(false);
+      return;
+    }
+
+    const sourceCode = activeInputSender === "A" ? langA : langB;
+    const targetCode = activeInputSender === "A" ? langB : langA;
+    const cacheKey = `${sourceCode}:${targetCode}:${clean}`;
+
+    const cached = liveDraftCacheRef.current.get(cacheKey);
+    if (cached !== undefined) {
+      setLiveDraftTranslation(cached);
+      setIsTranslatingDraft(false);
+      return;
+    }
+
+    if (sourceCode === targetCode) {
+      setLiveDraftTranslation(clean);
+      setIsTranslatingDraft(false);
+      return;
+    }
+
+    const controller = new AbortController();
+    setIsTranslatingDraft(true);
+
+    const timerId = window.setTimeout(async () => {
+      try {
+        const resp = await fetch("/api/translate-text", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          signal: controller.signal,
+          body: JSON.stringify({
+            text: clean,
+            sourceLanguageName: getLanguageLabel(sourceCode),
+            targetLanguageName: getLanguageLabel(targetCode),
+          }),
+        });
+        if (!resp.ok) {
+          throw new Error("HTTP error");
+        }
+        const data = (await resp.json()) as { translatedText?: string };
+        const translated = (data.translatedText || "").trim();
+        if (!controller.signal.aborted && translated) {
+          if (liveDraftCacheRef.current.size > 100) {
+            const firstKey = liveDraftCacheRef.current.keys().next().value;
+            if (firstKey) liveDraftCacheRef.current.delete(firstKey);
+          }
+          liveDraftCacheRef.current.set(cacheKey, translated);
+          setLiveDraftTranslation(translated);
+          void saveTranslationMemory(clean, sourceCode, targetCode, translated);
+        }
+      } catch (err) {
+        if (err instanceof Error && err.name === "AbortError") {
+          return;
+        }
+        const offlineRes = await translateOffline(clean, sourceCode, targetCode);
+        if (!controller.signal.aborted) {
+          setLiveDraftTranslation(offlineRes.translatedText);
+        }
+      } finally {
+        if (!controller.signal.aborted) {
+          setIsTranslatingDraft(false);
+        }
+      }
+    }, 300);
+
+    return () => {
+      window.clearTimeout(timerId);
+      controller.abort();
+    };
+  }, [textDraft, activeInputSender, langA, langB]);
 
   // Receive audio or text shared from WhatsApp / Facebook via PWA Web Share Target
   useEffect(() => {
@@ -218,12 +294,84 @@ export const DialogueTranslatorView: React.FC<DialogueTranslatorViewProps> = ({
 
   const getBlobDuration = (url: string): Promise<number> =>
     new Promise((resolve) => {
+      let settled = false;
+      const done = (val: number) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        resolve(val);
+      };
+      const timer = window.setTimeout(() => done(8), 1500);
       const audio = new Audio(url);
       audio.onloadedmetadata = () => {
-        resolve(Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : 8);
+        done(Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : 8);
       };
-      audio.onerror = () => resolve(8);
+      audio.onerror = () => done(8);
     });
+
+  const postJsonWithRetry = async <T,>(
+    url: string,
+    body: Record<string, unknown>,
+    maxRetries = 2
+  ): Promise<T> => {
+    let lastError: Error | null = null;
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      try {
+        const resp = await fetch(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        const rawText = await resp.text();
+        let parsed: (T & { error?: string }) | null = null;
+        try {
+          parsed = rawText ? (JSON.parse(rawText) as T & { error?: string }) : null;
+        } catch {
+          parsed = null;
+        }
+
+        if (!resp.ok) {
+          const isRetryableStatus =
+            resp.status === 502 || resp.status === 503 || resp.status === 504;
+          if (attempt < maxRetries && isRetryableStatus) {
+            await new Promise((r) => setTimeout(r, 700 * (attempt + 1)));
+            continue;
+          }
+          throw new Error(
+            parsed?.error ||
+              `Erreur serveur (${resp.status}). Vérifiez la connexion et réessayez.`
+          );
+        }
+
+        if (!parsed) {
+          throw new Error("Réponse invalide reçue du serveur.");
+        }
+        return parsed;
+      } catch (err) {
+        const isFetchFailure =
+          err instanceof TypeError ||
+          (err instanceof Error &&
+            (err.name === "AbortError" ||
+              err.message.toLowerCase().includes("failed to fetch") ||
+              err.message.toLowerCase().includes("network")));
+        if (attempt < maxRetries && isFetchFailure) {
+          await new Promise((r) => setTimeout(r, 700 * (attempt + 1)));
+          continue;
+        }
+        lastError =
+          err instanceof Error
+            ? err
+            : new Error("Impossible de joindre le serveur de traduction.");
+        if (attempt >= maxRetries) {
+          throw lastError;
+        }
+      }
+    }
+    throw (
+      lastError ||
+      new Error("Impossible de joindre le serveur de traduction.")
+    );
+  };
 
   const processAudioForSender = async (
     sender: "A" | "B",
@@ -247,38 +395,30 @@ export const DialogueTranslatorView: React.FC<DialogueTranslatorViewProps> = ({
         getBlobDuration(originalAudioUrl),
       ]);
 
-      const resp = await fetch("/api/transcribe-audio", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          audioBase64,
-          mimeType: blob.type || "audio/mp3",
-          fileName,
-          sourceLanguageName: getLanguageLabel(sourceCode),
-          targetLanguageName: getLanguageLabel(targetCode),
-          durationSeconds: durationSec,
-          generateVoiceReply: true,
-          voiceName: activeVoice.geminiVoice,
-          voiceStyle: activeVoice.stylePrompt,
-          speakerName: activeVoice.displayName,
-        }),
+      // Step 1: Fast transcription + translation without waiting on TTS in the same HTTP call
+      const data = await postJsonWithRetry<{
+        detectedLanguage?: string;
+        fullTranscript: string;
+        fullTranslation: string;
+        segments?: Array<{
+          startSec: number;
+          endSec: number;
+          original: string;
+          translated: string;
+        }>;
+      }>("/api/transcribe-audio", {
+        audioBase64,
+        mimeType: blob.type || "audio/webm",
+        fileName,
+        sourceLanguageName: getLanguageLabel(sourceCode),
+        targetLanguageName: getLanguageLabel(targetCode),
+        durationSeconds: durationSec,
+        generateVoiceReply: false,
       });
 
-      const data = await resp.json();
-      if (!resp.ok) {
-        setErrorMsg(data.error || "Impossible de traduire cet enregistrement audio.");
-        return;
-      }
-
-      const translatedAudioUrl = data.translatedAudioBase64
-        ? base64ToAudioBlobUrl(
-            data.translatedAudioBase64,
-            data.translatedAudioMimeType || "audio/wav"
-          )
-        : undefined;
-
+      const msgId = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       const newMsg: DialogueMessage = {
-        id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        id: msgId,
         sender,
         sourceLangCode: sourceCode,
         targetLangCode: targetCode,
@@ -286,7 +426,6 @@ export const DialogueTranslatorView: React.FC<DialogueTranslatorViewProps> = ({
         originalText: data.fullTranscript,
         translatedText: data.fullTranslation,
         originalAudioUrl,
-        translatedAudioUrl,
         segments: Array.isArray(data.segments) ? data.segments : [],
         durationSec: Math.round(durationSec),
         createdAt: Date.now(),
@@ -301,19 +440,69 @@ export const DialogueTranslatorView: React.FC<DialogueTranslatorViewProps> = ({
         data.fullTranslation
       );
 
-      if (autoPlayReply && translatedAudioUrl) {
-        bgAudio.playForFacebook(
-          {
-            id: newMsg.id,
-            title: newMsg.translatedText.slice(0, 60),
-            subtitle: `${getLanguageLabel(sourceCode)} → ${getLanguageLabel(targetCode)}`,
-            audioUrl: translatedAudioUrl,
-          },
-          0
-        );
+      // Step 2: Generate human voice reply in a separate fast request
+      if (data.fullTranslation?.trim()) {
+        setProcessingLabel(`Génération de la voix (${activeVoice.displayName})…`);
+        try {
+          const ttsData = await postJsonWithRetry<{
+            audioBase64?: string;
+            mimeType?: string;
+          }>("/api/tts", {
+            text: data.fullTranslation.trim(),
+            voiceName: activeVoice.geminiVoice,
+            voiceStyle: activeVoice.stylePrompt,
+            speakerName: activeVoice.displayName,
+          });
+
+          if (ttsData.audioBase64) {
+            const translatedAudioUrl = base64ToAudioBlobUrl(
+              ttsData.audioBase64,
+              ttsData.mimeType || "audio/wav"
+            );
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === msgId ? { ...m, translatedAudioUrl } : m
+              )
+            );
+            void saveDialogueMessageOffline({ ...newMsg, translatedAudioUrl }, blob);
+
+            if (autoPlayReply) {
+              bgAudio.playForFacebook(
+                {
+                  id: msgId,
+                  title: newMsg.translatedText.slice(0, 60),
+                  subtitle: `${getLanguageLabel(sourceCode)} → ${getLanguageLabel(targetCode)}`,
+                  audioUrl: translatedAudioUrl,
+                },
+                0
+              );
+            }
+          }
+        } catch {
+          if (autoPlayReply) {
+            speakWithDeviceVoice(
+              data.fullTranslation,
+              targetCode,
+              bgAudio.playbackRate,
+              activeVoice.gender
+            );
+          }
+          showTempNotice(
+            "Texte traduit affiché (synthèse vocale serveur temporairement indisponible)."
+          );
+        }
       }
-    } catch {
-      setErrorMsg("Erreur réseau lors de la traduction de l'audio.");
+    } catch (err) {
+      const msg =
+        err instanceof Error && err.message
+          ? err.message
+          : "Connexion impossible au serveur de traduction. Vérifiez votre connexion Internet et réessayez.";
+      setErrorMsg(
+        msg.toLowerCase().includes("failed to fetch") ||
+          msg.toLowerCase().includes("network")
+          ? "Connexion au serveur interrompue pendant l'envoi. Vérifiez Internet et réessayez."
+          : msg
+      );
     } finally {
       setIsProcessing(false);
       setProcessingLabel("");
@@ -413,18 +602,8 @@ export const DialogueTranslatorView: React.FC<DialogueTranslatorViewProps> = ({
       return;
     }
 
-    if (!isOnline) {
-      setErrorMsg(
-        "L'écoute automatique Facebook nécessite une connexion Internet pour transcrire et traduire le vocal."
-      );
-      return;
-    }
-
     if (recordingFor !== null) {
-      if (offlineDictationRef.current) {
-        offlineDictationRef.current.stop();
-        offlineDictationRef.current = null;
-      } else if (
+      if (
         mediaRecorderRef.current &&
         mediaRecorderRef.current.state !== "inactive"
       ) {
@@ -613,59 +792,14 @@ export const DialogueTranslatorView: React.FC<DialogueTranslatorViewProps> = ({
     }
 
     if (recordingFor === sender) {
-      if (offlineDictationRef.current) {
-        offlineDictationRef.current.stop();
-        offlineDictationRef.current = null;
-      } else {
-        mediaRecorderRef.current?.stop();
-      }
+      mediaRecorderRef.current?.stop();
       setRecordingFor(null);
       return;
     }
 
     if (recordingFor !== null) {
-      if (offlineDictationRef.current) {
-        offlineDictationRef.current.stop();
-        offlineDictationRef.current = null;
-      } else {
-        mediaRecorderRef.current?.stop();
-      }
+      mediaRecorderRef.current?.stop();
       setRecordingFor(null);
-    }
-
-    // Offline on-device dictation mode when no internet is available
-    if (!isOnline) {
-      if (!isDeviceDictationSupported()) {
-        setErrorMsg(
-          "Hors-ligne : utilisez le champ texte ou le guide de phrases ci-dessous (dictée vocale non supportée sur ce navigateur)."
-        );
-        return;
-      }
-      const sourceCode = sender === "A" ? langA : langB;
-      const targetCode = sender === "A" ? langB : langA;
-      let captured = "";
-      setErrorMsg(null);
-      setRecordingFor(sender);
-      offlineDictationRef.current = startOfflineDictation(
-        sourceCode,
-        (interim) => setTextDraft(interim),
-        (finalTxt) => {
-          captured = (captured ? captured + " " : "") + finalTxt;
-          setTextDraft(captured);
-        },
-        (msg) => {
-          setErrorMsg(msg);
-          setRecordingFor(null);
-        },
-        () => {
-          setRecordingFor(null);
-          if (captured.trim()) {
-            void handleTranslateTextDirect(sender, captured.trim(), sourceCode, targetCode);
-            setTextDraft("");
-          }
-        }
-      );
-      return;
     }
 
     try {
@@ -689,8 +823,12 @@ export const DialogueTranslatorView: React.FC<DialogueTranslatorViewProps> = ({
       }
       const mimeType = MediaRecorder.isTypeSupported("audio/webm")
         ? "audio/webm"
-        : "audio/mp4";
-      const recorder = new MediaRecorder(stream, { mimeType });
+        : MediaRecorder.isTypeSupported("audio/mp4")
+        ? "audio/mp4"
+        : "";
+      const recorder = mimeType
+        ? new MediaRecorder(stream, { mimeType })
+        : new MediaRecorder(stream);
       chunksRef.current = [];
       recordStartRef.current = Date.now();
 
@@ -699,7 +837,9 @@ export const DialogueTranslatorView: React.FC<DialogueTranslatorViewProps> = ({
       };
       recorder.onstop = () => {
         stream.getTracks().forEach((t) => t.stop());
-        const blob = new Blob(chunksRef.current, { type: mimeType });
+        const resolvedType = recorder.mimeType || mimeType || "audio/webm";
+        const ext = resolvedType.includes("mp4") ? "m4a" : "webm";
+        const blob = new Blob(chunksRef.current, { type: resolvedType });
         if (blob.size < 200) {
           setErrorMsg("Enregistrement trop court. Maintenez ou parlez quelques secondes.");
           return;
@@ -707,12 +847,12 @@ export const DialogueTranslatorView: React.FC<DialogueTranslatorViewProps> = ({
         void processAudioForSender(
           sender,
           blob,
-          `vocal-${sender}-${Date.now()}.webm`
+          `vocal-${sender}-${Date.now()}.${ext}`
         );
       };
 
       mediaRecorderRef.current = recorder;
-      recorder.start();
+      recorder.start(250);
       setRecordingFor(sender);
     } catch {
       setErrorMsg(
@@ -766,46 +906,45 @@ export const DialogueTranslatorView: React.FC<DialogueTranslatorViewProps> = ({
     };
 
     try {
-      if (!isOnline) {
-        await commitOfflineMessage();
-        return;
+      const cacheKey = `${sourceCode}:${targetCode}:${clean}`;
+      const cachedLive = liveDraftCacheRef.current.get(cacheKey);
+      let translatedText = cachedLive || "";
+
+      if (!translatedText) {
+        const trData = await postJsonWithRetry<{ translatedText?: string }>(
+          "/api/translate-text",
+          {
+            text: clean,
+            sourceLanguageName: getLanguageLabel(sourceCode),
+            targetLanguageName: getLanguageLabel(targetCode),
+          }
+        );
+        translatedText = (trData.translatedText || clean).trim();
+        liveDraftCacheRef.current.set(cacheKey, translatedText);
       }
 
-      const trResp = await fetch("/api/translate-text", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          text: clean,
-          sourceLanguageName: getLanguageLabel(sourceCode),
-          targetLanguageName: getLanguageLabel(targetCode),
-        }),
-      });
-      const trData = (await trResp.json()) as { translatedText?: string; error?: string };
-      if (!trResp.ok) {
-        setErrorMsg(trData.error || "Erreur de traduction.");
-        return;
-      }
-
-      const translatedText = (trData.translatedText || clean).trim();
       void saveTranslationMemory(clean, sourceCode, targetCode, translatedText);
 
-      const ttsResp = await fetch("/api/tts", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
+      let translatedAudioUrl: string | undefined;
+      try {
+        const ttsData = await postJsonWithRetry<{
+          audioBase64?: string;
+          mimeType?: string;
+        }>("/api/tts", {
           text: translatedText,
           voiceName: activeVoice.geminiVoice,
           voiceStyle: activeVoice.stylePrompt,
           speakerName: activeVoice.displayName,
-        }),
-      });
-      const ttsData = (await ttsResp.json()) as { audioBase64?: string; mimeType?: string };
-      const translatedAudioUrl = ttsData.audioBase64
-        ? base64ToAudioBlobUrl(
-            ttsData.audioBase64,
-            ttsData.mimeType || "audio/wav"
-          )
-        : undefined;
+        });
+        translatedAudioUrl = ttsData.audioBase64
+          ? base64ToAudioBlobUrl(
+              ttsData.audioBase64,
+              ttsData.mimeType || "audio/wav"
+            )
+          : undefined;
+      } catch {
+        // Text translation succeeded; allow device voice fallback if TTS fails
+      }
 
       const newMsg: DialogueMessage = {
         id: `${Date.now()}`,
@@ -1570,61 +1709,163 @@ export const DialogueTranslatorView: React.FC<DialogueTranslatorViewProps> = ({
               )}
             </div>
 
-            {/* Quick Text -> Translated Voice Message Composer */}
+            {/* Quick Google-Translate-Style Live Text Translator & Voice Composer */}
             <form
               onSubmit={(e) => void handleSendTextMessage(e)}
-              className="p-3.5 border-t border-slate-100 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/40 flex flex-col sm:flex-row gap-2"
+              className="p-3.5 border-t border-slate-100 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/40 space-y-2.5"
             >
-              <div className="inline-flex p-1 rounded-xl bg-slate-200/70 dark:bg-slate-800 shrink-0 self-start sm:self-auto">
-                <button
-                  type="button"
-                  onClick={() => setActiveInputSender("A")}
-                  className={`min-h-[36px] px-3 rounded-lg text-xs font-medium whitespace-nowrap ${
-                    activeInputSender === "A"
-                      ? "bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm"
-                      : "text-slate-600 dark:text-slate-400"
-                  }`}
-                >
-                  Vous ({getLanguageLabel(langA)})
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setActiveInputSender("B")}
-                  className={`min-h-[36px] px-3 rounded-lg text-xs font-medium whitespace-nowrap ${
-                    activeInputSender === "B"
-                      ? "bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm"
-                      : "text-slate-600 dark:text-slate-400"
-                  }`}
-                >
-                  Contact ({getLanguageLabel(langB)})
-                </button>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="inline-flex p-1 rounded-xl bg-slate-200/70 dark:bg-slate-800 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setActiveInputSender("A")}
+                    className={`min-h-[36px] px-3 rounded-lg text-xs font-medium whitespace-nowrap ${
+                      activeInputSender === "A"
+                        ? "bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm"
+                        : "text-slate-600 dark:text-slate-400"
+                    }`}
+                  >
+                    Vous ({getLanguageLabel(langA)})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setActiveInputSender("B")}
+                    className={`min-h-[36px] px-3 rounded-lg text-xs font-medium whitespace-nowrap ${
+                      activeInputSender === "B"
+                        ? "bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm"
+                        : "text-slate-600 dark:text-slate-400"
+                    }`}
+                  >
+                    Contact ({getLanguageLabel(langB)})
+                  </button>
+                </div>
+
+                <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                  {getLanguageLabel(activeInputSender === "A" ? langA : langB)} →{" "}
+                  {getLanguageLabel(activeInputSender === "A" ? langB : langA)}
+                </span>
               </div>
 
-              <div className="flex-1 flex gap-2">
-                <input
-                  type="text"
-                  value={textDraft}
-                  onChange={(e) => setTextDraft(e.target.value)}
-                  placeholder={
-                    activeInputSender === "A"
-                      ? `Écrire en ${getLanguageLabel(langA)} pour générer un vocal en ${getLanguageLabel(
-                          langB
-                        )}…`
-                      : `Coller un texte en ${getLanguageLabel(langB)} à traduire en ${getLanguageLabel(
-                          langA
-                        )}…`
-                  }
-                  className="flex-1 min-h-[44px] px-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600"
-                />
-                <button
-                  type="submit"
-                  disabled={isProcessing}
-                  aria-label="Traduire et générer le message vocal"
-                  className="min-h-[44px] px-4 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-medium flex items-center justify-center gap-1.5 disabled:opacity-50 whitespace-nowrap shrink-0"
-                >
-                  <Send className="w-4 h-4" />
-                  <span className="hidden sm:inline">Traduire</span>
-                </button>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                {/* Source Text Input */}
+                <div className="relative flex flex-col rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 focus-within:ring-2 focus-within:ring-blue-600">
+                  <textarea
+                    rows={2}
+                    value={textDraft}
+                    onChange={(e) => setTextDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && !e.shiftKey) {
+                        e.preventDefault();
+                        if (textDraft.trim() && !isProcessing) {
+                          const sender = activeInputSender;
+                          const sourceCode = sender === "A" ? langA : langB;
+                          const targetCode = sender === "A" ? langB : langA;
+                          void handleTranslateTextDirect(
+                            sender,
+                            textDraft.trim(),
+                            sourceCode,
+                            targetCode
+                          );
+                        }
+                      }
+                    }}
+                    placeholder={
+                      activeInputSender === "A"
+                        ? `Écrivez en ${getLanguageLabel(langA)} — traduction en direct…`
+                        : `Écrivez ou collez en ${getLanguageLabel(langB)} — traduction en direct…`
+                    }
+                    className="w-full resize-none bg-transparent px-3.5 py-2.5 pr-9 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none"
+                  />
+                  {textDraft && (
+                    <button
+                      type="button"
+                      aria-label="Effacer le texte"
+                      onClick={() => {
+                        setTextDraft("");
+                        setLiveDraftTranslation("");
+                      }}
+                      className="absolute top-2 right-2 w-7 h-7 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-center"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  )}
+                </div>
+
+                {/* Live Instant Translation Output (Google Translate style) */}
+                <div className="flex flex-col justify-between rounded-xl border border-blue-200/80 dark:border-blue-900/60 bg-blue-50/60 dark:bg-blue-950/25 px-3.5 py-2.5 min-h-[72px] gap-2">
+                  <div className="flex items-start justify-between gap-2">
+                    <p
+                      className={`text-sm leading-relaxed break-words flex-1 ${
+                        liveDraftTranslation
+                          ? "font-medium text-slate-900 dark:text-white"
+                          : "text-slate-400 dark:text-slate-500"
+                      }`}
+                    >
+                      {textDraft.trim()
+                        ? liveDraftTranslation ||
+                          (isTranslatingDraft ? "Traduction en cours…" : "…")
+                        : `Traduction instantanée en ${getLanguageLabel(
+                            activeInputSender === "A" ? langB : langA
+                          )}…`}
+                    </p>
+                    {isTranslatingDraft && (
+                      <Loader2 className="w-4 h-4 animate-spin text-blue-600 dark:text-blue-400 shrink-0 mt-0.5" />
+                    )}
+                  </div>
+
+                  <div className="flex items-center justify-end gap-1.5 flex-wrap">
+                    {liveDraftTranslation && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const targetCode = activeInputSender === "A" ? langB : langA;
+                            speakWithDeviceVoice(
+                              liveDraftTranslation,
+                              targetCode,
+                              bgAudio.playbackRate,
+                              activeVoice.gender
+                            );
+                          }}
+                          className="min-h-[34px] px-2.5 rounded-lg border border-blue-200 dark:border-blue-800 bg-white dark:bg-slate-900 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 flex items-center gap-1 whitespace-nowrap"
+                        >
+                          <Volume2 className="w-3.5 h-3.5" />
+                          <span>Écouter</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void navigator.clipboard.writeText(liveDraftTranslation);
+                            setLiveCopied(true);
+                            setTimeout(() => setLiveCopied(false), 1600);
+                          }}
+                          className="min-h-[34px] px-2.5 rounded-lg border border-blue-200 dark:border-blue-800 bg-white dark:bg-slate-900 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 flex items-center gap-1 whitespace-nowrap"
+                        >
+                          {liveCopied ? (
+                            <>
+                              <Check className="w-3.5 h-3.5 text-emerald-600" />
+                              <span>Copié</span>
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="w-3.5 h-3.5" />
+                              <span>Copier</span>
+                            </>
+                          )}
+                        </button>
+                      </>
+                    )}
+                    <button
+                      type="submit"
+                      disabled={isProcessing || !textDraft.trim()}
+                      aria-label="Générer le message vocal traduit"
+                      className="min-h-[34px] px-3 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold flex items-center justify-center gap-1.5 disabled:opacity-50 whitespace-nowrap"
+                    >
+                      <Send className="w-3.5 h-3.5" />
+                      <span>Générer vocal</span>
+                    </button>
+                  </div>
+                </div>
               </div>
             </form>
           </section>

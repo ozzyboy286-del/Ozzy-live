@@ -89,6 +89,41 @@ function formatGeminiError(err: unknown): { status: number; message: string; cod
   };
 }
 
+function isTransientGeminiError(err: unknown): boolean {
+  const raw = extractErrorText(err);
+  return (
+    raw.includes("503") ||
+    raw.includes("500") ||
+    raw.includes("429") ||
+    raw.includes("UNAVAILABLE") ||
+    raw.includes("RESOURCE_EXHAUSTED") ||
+    raw.includes("ECONNRESET") ||
+    raw.includes("ETIMEDOUT") ||
+    raw.includes("fetch failed")
+  );
+}
+
+async function withRetry<T>(
+  fn: () => Promise<T>,
+  maxRetries = 1,
+  baseDelayMs = 600
+): Promise<T> {
+  let lastErr: unknown;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      return await fn();
+    } catch (err) {
+      lastErr = err;
+      if (attempt < maxRetries && isTransientGeminiError(err)) {
+        await new Promise((r) => setTimeout(r, baseDelayMs * (attempt + 1)));
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastErr;
+}
+
 function normalizeAudioMimeType(mimeType?: string, fileName?: string): string {
   const lower = (mimeType || "").toLowerCase().split(";")[0].trim();
   const ext = (fileName || "").toLowerCase().split(".").pop() || "";
@@ -180,43 +215,55 @@ async function synthesizeHumanSpeech(params: {
     });
 
   try {
-    const resp = await buildRequest("gemini-3.8-flash-tts");
+    const resp = await withRetry(() => buildRequest("gemini-3.8-flash-tts"), 1, 500);
     const data = resp.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
     if (data) return data;
   } catch (err) {
     const raw = extractErrorText(err);
-    // Retry with gemini-3.8-flash-lite-tts on quota/transient errors or unsupported voice names on lite
-    if (!raw.includes("429") && !raw.includes("RESOURCE_EXHAUSTED") && !raw.includes("NOT_FOUND")) {
+    // Retry with gemini-3.8-flash-lite-tts on quota/high-demand/transient errors
+    if (
+      !raw.includes("429") &&
+      !raw.includes("503") &&
+      !raw.includes("500") &&
+      !raw.includes("UNAVAILABLE") &&
+      !raw.includes("RESOURCE_EXHAUSTED") &&
+      !raw.includes("NOT_FOUND")
+    ) {
       throw err;
     }
   }
 
   const liteAllowed = ["Kore", "Zephyr", "Puck", "Charon", "Fenrir"];
   const liteVoice = liteAllowed.includes(selectedVoice) ? selectedVoice : "Zephyr";
-  const fallbackResp = await v1BetaAi.models.generateContent({
-    model: "gemini-3.8-flash-lite-tts",
-    contents: [
-      {
-        role: "user",
-        parts: [
+  const fallbackResp = await withRetry(
+    () =>
+      v1BetaAi.models.generateContent({
+        model: "gemini-3.8-flash-lite-tts",
+        contents: [
           {
-            text: params.text,
-            speechMetadata: {
-              style: effectiveStyle,
-            },
+            role: "user",
+            parts: [
+              {
+                text: params.text,
+                speechMetadata: {
+                  style: effectiveStyle,
+                },
+              },
+            ],
           },
         ],
-      },
-    ],
-    config: {
-      responseModalities: ["AUDIO"],
-      speechConfig: {
-        voiceConfig: {
-          prebuiltVoiceConfig: { voiceName: liteVoice },
+        config: {
+          responseModalities: ["AUDIO"],
+          speechConfig: {
+            voiceConfig: {
+              prebuiltVoiceConfig: { voiceName: liteVoice },
+            },
+          },
         },
-      },
-    },
-  });
+      }),
+    1,
+    500
+  );
   return fallbackResp.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
 }
 
@@ -254,18 +301,23 @@ async function startServer() {
       }
 
       const ai = getAiClient();
-      const response = await ai.models.generateContent({
-        model: "gemini-4-hydrogen",
-        contents: text.trim(),
-        config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          systemInstruction: `Tu es un traducteur conversationnel fidèle et naturel (adapté aux messages vocaux Facebook/Messenger et sous-titres en direct). Traduis le message ${
-            sourceLanguageName && sourceLanguageName !== "Détection auto"
-              ? `depuis (${sourceLanguageName}) `
-              : ""
-          }vers (${targetLanguageName}). Réponds UNIQUEMENT avec la traduction finale, sans guillemets, sans explications, sans notes.`,
-        },
-      });
+      const response = await withRetry(
+        () =>
+          ai.models.generateContent({
+            model: "gemini-4-hydrogen",
+            contents: text.trim(),
+            config: {
+              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+              systemInstruction: `Tu es un traducteur conversationnel fidèle et naturel (adapté aux messages vocaux Facebook/Messenger et sous-titres en direct). Traduis le message ${
+                sourceLanguageName && sourceLanguageName !== "Détection auto"
+                  ? `depuis (${sourceLanguageName}) `
+                  : ""
+              }vers (${targetLanguageName}). Réponds UNIQUEMENT avec la traduction finale, sans guillemets, sans explications, sans notes.`,
+            },
+          }),
+        1,
+        300
+      );
 
       res.json({ translatedText: (response.text ?? "").trim() });
     } catch (err) {
@@ -312,72 +364,11 @@ async function startServer() {
       }
 
       const normalizedMime = normalizeAudioMimeType(mimeType, fileName);
-
-      // Step 1: Dedicated speech transcription via gemini-3.5-transcribe (requires v1beta)
-      const transcribeResp = await v1BetaAi.models.generateContent({
-        model: "gemini-3.5-transcribe",
-        contents: {
-          parts: [
-            {
-              inlineData: {
-                mimeType: normalizedMime,
-                data: audioBase64,
-              },
-            },
-            {
-              text:
-                sourceLanguageName && sourceLanguageName !== "Détection auto"
-                  ? `Transcris fidèlement l'intégralité de cet enregistrement audio (${sourceLanguageName}) avec la ponctuation naturelle.`
-                  : "Transcris fidèlement l'intégralité de cet enregistrement audio avec la ponctuation naturelle.",
-            },
-          ],
-        },
-      });
-
-      const rawTranscript = (transcribeResp.text ?? "").trim();
-      if (!rawTranscript) {
-        res.status(422).json({ error: "Aucune parole détectée dans cet enregistrement audio." });
-        return;
-      }
-
-      // Step 2: Segment into subtitle cues and translate into target language
       const ai = getAiClient();
       const totalDuration = Math.max(3, Math.round(durationSeconds || 12));
-      const structuredResp = await ai.models.generateContent({
-        model: "gemini-4-hydrogen",
-        contents: `Transcription source (durée totale estimée: ${totalDuration} secondes):\n"""\n${rawTranscript}\n"""\n\nDécoupe ce texte en segments de sous-titres naturels (1 à 2 phrases courtes max par segment, répartis proportionnellement de 0 à ${totalDuration} secondes), détecte la langue source, et traduis chaque segment naturellement vers : ${targetLanguageName}.`,
-        config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          responseMimeType: "application/json",
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              detectedLanguage: {
-                type: Type.STRING,
-                description: "Nom en français de la langue parlée détectée.",
-              },
-              fullTranslation: {
-                type: Type.STRING,
-                description: "Traduction complète et fluide du texte entier.",
-              },
-              segments: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    startSec: { type: Type.NUMBER },
-                    endSec: { type: Type.NUMBER },
-                    original: { type: Type.STRING },
-                    translated: { type: Type.STRING },
-                  },
-                },
-              },
-            },
-          },
-        },
-      });
 
-      const parsed = JSON.parse((structuredResp.text ?? "{}").trim()) as {
+      let rawTranscript = "";
+      let parsed: {
         detectedLanguage?: string;
         fullTranslation?: string;
         segments?: Array<{
@@ -386,7 +377,157 @@ async function startServer() {
           original: string;
           translated: string;
         }>;
-      };
+      } = {};
+
+      // Step 1: Dedicated speech transcription via gemini-3.5-transcribe (with retry)
+      try {
+        const transcribeResp = await withRetry(
+          () =>
+            v1BetaAi.models.generateContent({
+              model: "gemini-3.5-transcribe",
+              contents: {
+                parts: [
+                  {
+                    inlineData: {
+                      mimeType: normalizedMime,
+                      data: audioBase64,
+                    },
+                  },
+                  {
+                    text:
+                      sourceLanguageName && sourceLanguageName !== "Détection auto"
+                        ? `Transcris fidèlement l'intégralité de cet enregistrement audio (${sourceLanguageName}) avec la ponctuation naturelle.`
+                        : "Transcris fidèlement l'intégralité de cet enregistrement audio avec la ponctuation naturelle.",
+                  },
+                ],
+              },
+            }),
+          1,
+          500
+        );
+
+        rawTranscript = (transcribeResp.text ?? "").trim();
+        if (!rawTranscript) {
+          res.status(422).json({ error: "Aucune parole détectée dans cet enregistrement audio." });
+          return;
+        }
+
+        // Step 2: Segment into subtitle cues and translate into target language
+        const structuredResp = await withRetry(
+          () =>
+            ai.models.generateContent({
+              model: "gemini-4-hydrogen",
+              contents: `Transcription source (durée totale estimée: ${totalDuration} secondes):\n"""\n${rawTranscript}\n"""\n\nDécoupe ce texte en segments de sous-titres naturels (1 à 2 phrases courtes max par segment, répartis proportionnellement de 0 à ${totalDuration} secondes), détecte la langue source, et traduis chaque segment naturellement vers : ${targetLanguageName}.`,
+              config: {
+                thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+                responseMimeType: "application/json",
+                responseSchema: {
+                  type: Type.OBJECT,
+                  properties: {
+                    detectedLanguage: {
+                      type: Type.STRING,
+                      description: "Nom en français de la langue parlée détectée.",
+                    },
+                    fullTranslation: {
+                      type: Type.STRING,
+                      description: "Traduction complète et fluide du texte entier.",
+                    },
+                    segments: {
+                      type: Type.ARRAY,
+                      items: {
+                        type: Type.OBJECT,
+                        properties: {
+                          startSec: { type: Type.NUMBER },
+                          endSec: { type: Type.NUMBER },
+                          original: { type: Type.STRING },
+                          translated: { type: Type.STRING },
+                        },
+                      },
+                    },
+                  },
+                },
+              },
+            }),
+          1,
+          500
+        );
+
+        parsed = JSON.parse((structuredResp.text ?? "{}").trim()) as typeof parsed;
+      } catch (transcribeErr) {
+        // Fallback to single-pass multimodal gemini-4-hydrogen if gemini-3.5-transcribe hits 503/500/429 high demand
+        if (!isTransientGeminiError(transcribeErr)) {
+          throw transcribeErr;
+        }
+
+        const fallbackResp = await withRetry(
+          () =>
+            ai.models.generateContent({
+              model: "gemini-4-hydrogen",
+              contents: {
+                parts: [
+                  {
+                    inlineData: {
+                      mimeType: normalizedMime,
+                      data: audioBase64,
+                    },
+                  },
+                  {
+                    text: `Écoute cet enregistrement audio (${
+                      sourceLanguageName && sourceLanguageName !== "Détection auto"
+                        ? `langue attendue: ${sourceLanguageName}`
+                        : "détecte la langue"
+                    }, durée estimée: ${totalDuration} secondes). Transcris fidèlement tout ce qui est dit dans fullTranscript, découpe en segments chronologiques et traduis naturellement vers : ${targetLanguageName}.`,
+                  },
+                ],
+              },
+              config: {
+                thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+                responseMimeType: "application/json",
+                responseSchema: {
+                  type: Type.OBJECT,
+                  properties: {
+                    detectedLanguage: {
+                      type: Type.STRING,
+                      description: "Nom en français de la langue parlée détectée.",
+                    },
+                    fullTranscript: {
+                      type: Type.STRING,
+                      description: "Transcription fidèle complète de l'audio.",
+                    },
+                    fullTranslation: {
+                      type: Type.STRING,
+                      description: "Traduction complète et fluide du texte entier.",
+                    },
+                    segments: {
+                      type: Type.ARRAY,
+                      items: {
+                        type: Type.OBJECT,
+                        properties: {
+                          startSec: { type: Type.NUMBER },
+                          endSec: { type: Type.NUMBER },
+                          original: { type: Type.STRING },
+                          translated: { type: Type.STRING },
+                        },
+                      },
+                    },
+                  },
+                },
+              },
+            }),
+          1,
+          500
+        );
+
+        const fbParsed = JSON.parse((fallbackResp.text ?? "{}").trim()) as typeof parsed & {
+          fullTranscript?: string;
+        };
+        rawTranscript = (fbParsed.fullTranscript || "").trim();
+        if (!rawTranscript) {
+          res.status(422).json({ error: "Aucune parole détectée dans cet enregistrement audio." });
+          return;
+        }
+        parsed = fbParsed;
+      }
 
       const fullTranslation = (parsed.fullTranslation || rawTranscript).trim();
 
@@ -592,7 +733,7 @@ async function startServer() {
       if (mode === "translate") {
         // Dedicated speech-to-speech live translation + live input/output subtitles
         liveSession = await liveAi.live.connect({
-          model: "gemini-3.5-live-translate-preview",
+          model: "gemini-4-live-translate",
           config: {
             responseModalities: [Modality.AUDIO],
             inputAudioTranscription: {},

@@ -46,7 +46,11 @@ export function createSilentWavBlobUrl(durationSec = 1): string {
 }
 
 export function base64ToAudioBlobUrl(base64: string, mimeType = "audio/wav"): string {
-  const binary = atob(base64);
+  const cleanBase64 = base64
+    .replace(/-/g, "+")
+    .replace(/_/g, "/")
+    .replace(/\s+/g, "");
+  const binary = atob(cleanBase64);
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) {
     bytes[i] = binary.charCodeAt(i);

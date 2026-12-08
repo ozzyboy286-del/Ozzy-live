@@ -1,250 +1,393 @@
-import { useEffect, useState } from "react";
-import {
-  MessagesSquare,
-  Mic,
-  Film,
-  Clock,
-  Sun,
-  Moon,
-  WifiOff,
-} from "lucide-react";
-import { AppTab, SavedSession } from "./types";
-import { DialogueTranslatorView } from "./components/DialogueTranslatorView";
-import { LiveTranslatorView } from "./components/LiveTranslatorView";
-import { PhotoToVideoView } from "./components/PhotoToVideoView";
-import { HistoryView } from "./components/HistoryView";
-import { PWAInstallButton } from "./components/PWAInstallButton";
-import { useOnlineStatus } from "./hooks/useOnlineStatus";
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import { LobbyView } from "./components/LobbyView.tsx";
+import { MatchArenaView } from "./components/MatchArenaView.tsx";
+import { OnlineRoomView, type RoomSnapshot } from "./components/OnlineRoomView.tsx";
+import type { QuizRoomSnapshot } from "./components/QuizView.tsx";
+import type {
+  BotDifficulty,
+  ChatEntry,
+  GameState,
+  MatchAppearance,
+  MatchMode,
+  PlayerInput,
+  Team,
+  TieBreakerMode,
+} from "./game/types.ts";
 
-const STORAGE_SESSIONS_KEY = "ozzylive_sessions_v1";
-const STORAGE_THEME_KEY = "ozzylive_theme_v1";
+type ScreenMode =
+  | { type: "lobby" }
+  | {
+      type: "local_match";
+      kind: "ai" | "local2p";
+      mode: MatchMode;
+      withGoalies: boolean;
+      powerUpsEnabled: boolean;
+      tieBreaker: TieBreakerMode;
+      appearance: MatchAppearance;
+      durationSec: number;
+      difficulty: BotDifficulty;
+    }
+  | { type: "online_room" };
 
-const NAV_ITEMS: Array<{
-  id: AppTab;
-  label: string;
-  mobileLabel: string;
-  icon: typeof Mic;
-}> = [
-  { id: "dialogue", label: "Dialogue", mobileLabel: "Dialogue", icon: MessagesSquare },
-  { id: "live", label: "En direct", mobileLabel: "En direct", icon: Mic },
-  { id: "video-studio", label: "Photo Vidéo", mobileLabel: "Vidéo", icon: Film },
-  { id: "history", label: "Historique", mobileLabel: "Historique", icon: Clock },
-];
+const PROFILE_STORAGE_KEY = "stade_duel_profile_v1";
+
+function loadSavedProfile(): { name: string; number: number } {
+  try {
+    const raw = localStorage.getItem(PROFILE_STORAGE_KEY);
+    if (!raw) return { name: "jboy Ozzy", number: 10 };
+    const parsed = JSON.parse(raw) as { name?: string; number?: number };
+    return {
+      name: typeof parsed.name === "string" && parsed.name.trim() ? parsed.name : "jboy Ozzy",
+      number: typeof parsed.number === "number" ? parsed.number : 10,
+    };
+  } catch {
+    return { name: "jboy Ozzy", number: 10 };
+  }
+}
 
 export default function App() {
-  const isOnline = useOnlineStatus();
-  const [activeTab, setActiveTab] = useState<AppTab>("dialogue");
-  const [isDark, setIsDark] = useState<boolean>(() => {
+  const initial = loadSavedProfile();
+  const [playerName, setPlayerName] = useState(initial.name);
+  const [playerNumber, setPlayerNumber] = useState(initial.number);
+  const [screen, setScreen] = useState<ScreenMode>({ type: "lobby" });
+
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [clientId, setClientId] = useState<string>("");
+  const [room, setRoom] = useState<RoomSnapshot | null>(null);
+  const [onlineGameState, setOnlineGameState] = useState<GameState | null>(null);
+  const [quizRoom, setQuizRoom] = useState<QuizRoomSnapshot | null>(null);
+  const [pingMs, setPingMs] = useState<number | null>(null);
+
+  const wsRef = useRef<WebSocket | null>(null);
+  const pendingActionRef = useRef<(() => void) | null>(null);
+
+  const handleProfileChange = (name: string, number: number) => {
+    setPlayerName(name);
+    setPlayerNumber(number);
     try {
-      return localStorage.getItem(STORAGE_THEME_KEY) === "dark";
+      localStorage.setItem(PROFILE_STORAGE_KEY, JSON.stringify({ name, number }));
     } catch {
-      return false;
+      // Ignore storage failures
     }
-  });
-  const [sessions, setSessions] = useState<SavedSession[]>(() => {
-    try {
-      const raw = localStorage.getItem(STORAGE_SESSIONS_KEY);
-      return raw ? (JSON.parse(raw) as SavedSession[]) : [];
-    } catch {
-      return [];
+  };
+
+  const ensureSocketConnected = useCallback((onOpenAction?: () => void) => {
+    const existing = wsRef.current;
+    if (existing && existing.readyState === WebSocket.OPEN) {
+      onOpenAction?.();
+      return;
     }
-  });
+    if (existing && existing.readyState === WebSocket.CONNECTING) {
+      pendingActionRef.current = onOpenAction || null;
+      return;
+    }
+
+    pendingActionRef.current = onOpenAction || null;
+    const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+    const ws = new WebSocket(`${protocol}//${window.location.host}/ws/game`);
+    wsRef.current = ws;
+
+    ws.onopen = () => {
+      setErrorMessage(null);
+      if (pendingActionRef.current) {
+        const fn = pendingActionRef.current;
+        pendingActionRef.current = null;
+        fn();
+      }
+    };
+
+    ws.onmessage = (event) => {
+      let msg: Record<string, unknown>;
+      try {
+        msg = JSON.parse(event.data as string) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+
+      if (msg.type === "welcome" && typeof msg.clientId === "string") {
+        setClientId(msg.clientId);
+        return;
+      }
+
+      if (msg.type === "pong" && typeof msg.t === "number") {
+        setPingMs(Math.max(1, Math.round(performance.now() - msg.t)));
+        return;
+      }
+
+      if (msg.type === "error" && typeof msg.message === "string") {
+        setErrorMessage(msg.message);
+        return;
+      }
+
+      if (msg.type === "room:joined" || msg.type === "room:snapshot") {
+        if (typeof msg.clientId === "string") setClientId(msg.clientId);
+        const r = msg.room as RoomSnapshot & { gameState?: GameState | null };
+        setRoom({
+          code: r.code,
+          name: r.name,
+          mode: r.mode,
+          withGoalies: r.withGoalies,
+          powerUpsEnabled: r.powerUpsEnabled,
+          tieBreaker: r.tieBreaker,
+          appearance: r.appearance,
+          durationSec: r.durationSec,
+          isPublic: r.isPublic,
+          members: r.members,
+          chat: r.chat,
+        });
+        setOnlineGameState(r.gameState || null);
+        setScreen({ type: "online_room" });
+        setErrorMessage(null);
+        return;
+      }
+
+      if (msg.type === "room:left") {
+        setRoom(null);
+        setOnlineGameState(null);
+        setScreen({ type: "lobby" });
+        return;
+      }
+
+      if (msg.type === "game:state") {
+        setOnlineGameState(msg.state as GameState);
+        return;
+      }
+
+      if (msg.type === "quiz:joined" || msg.type === "quiz:state") {
+        if (typeof msg.clientId === "string") setClientId(msg.clientId);
+        setQuizRoom(msg.quizRoom as QuizRoomSnapshot);
+        setErrorMessage(null);
+        return;
+      }
+
+      if (msg.type === "quiz:left") {
+        setQuizRoom(null);
+        return;
+      }
+
+      if (msg.type === "chat:new") {
+        const entry = msg.entry as ChatEntry;
+        setRoom((prev) =>
+          prev
+            ? {
+                ...prev,
+                chat: [...prev.chat.slice(-40), entry],
+              }
+            : prev
+        );
+      }
+    };
+
+    ws.onerror = () => {
+      setErrorMessage("Connexion temps réel interrompue. Veuillez réessayer.");
+    };
+
+    ws.onclose = () => {
+      wsRef.current = null;
+    };
+  }, []);
 
   useEffect(() => {
-    const root = document.documentElement;
-    if (isDark) {
-      root.classList.add("dark");
-    } else {
-      root.classList.remove("dark");
-    }
-    try {
-      localStorage.setItem(STORAGE_THEME_KEY, isDark ? "dark" : "light");
-    } catch {
-      // Ignore storage errors
-    }
-  }, [isDark]);
+    if (screen.type !== "online_room") return;
+    const id = window.setInterval(() => {
+      const ws = wsRef.current;
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: "ping", t: performance.now() }));
+      }
+    }, 2500);
+    return () => window.clearInterval(id);
+  }, [screen.type]);
 
   useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_SESSIONS_KEY, JSON.stringify(sessions));
-    } catch {
-      // Ignore storage errors
+    const params = new URLSearchParams(window.location.search);
+    const inviteCode = params.get("room");
+    if (inviteCode && inviteCode.trim().length >= 3) {
+      const cleanCode = inviteCode.trim().toUpperCase();
+      ensureSocketConnected(() => {
+        wsRef.current?.send(
+          JSON.stringify({
+            type: "room:join",
+            code: cleanCode,
+            name: playerName,
+            number: playerNumber,
+          })
+        );
+      });
+      window.history.replaceState({}, "", window.location.pathname);
     }
-  }, [sessions]);
+  }, [ensureSocketConnected]);
 
-  const handleSaveSession = (session: SavedSession) => {
-    setSessions((prev) => [session, ...prev]);
+  const sendWs = useCallback((payload: Record<string, unknown>) => {
+    const ws = wsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(payload));
+    }
+  }, []);
+
+  const handleCreateRoom = (opts: {
+    roomName: string;
+    mode: MatchMode;
+    withGoalies: boolean;
+    powerUpsEnabled: boolean;
+    tieBreaker: TieBreakerMode;
+    appearance: MatchAppearance;
+    durationSec: number;
+    isPublic: boolean;
+  }) => {
+    setErrorMessage(null);
+    ensureSocketConnected(() => {
+      sendWs({
+        type: "room:create",
+        name: playerName,
+        number: playerNumber,
+        ...opts,
+      });
+    });
   };
 
-  const handleDeleteSession = (id: string) => {
-    setSessions((prev) => prev.filter((s) => s.id !== id));
+  const handleJoinRoom = (code: string) => {
+    setErrorMessage(null);
+    ensureSocketConnected(() => {
+      sendWs({
+        type: "room:join",
+        code,
+        name: playerName,
+        number: playerNumber,
+      });
+    });
   };
 
-  const pageHeading: Record<AppTab, { title: string; subtitle: string }> = {
-    dialogue: {
-      title: "Traducteur de vocaux Facebook & Messagerie",
-      subtitle:
-        "Traduisez un message audio reçu dans votre langue avec sous-titres automatiques, et générez votre réponse vocale traduite pour votre interlocuteur.",
-    },
-    live: {
-      title: "Traduction audio & sous-titres en direct",
-      subtitle:
-        "Captez la voix en temps réel via microphone, affichez des sous-titres instantanés et écoutez la traduction.",
-    },
-    "video-studio": {
-      title: "Studio Photo vers Vidéo",
-      subtitle:
-        "Transformez une photo importée en séquence vidéo animée au format 16:9 ou 9:16.",
-    },
-    history: {
-      title: "Historique des sessions",
-      subtitle:
-        "Retrouvez, copiez et exportez vos traductions et sous-titres au format SRT.",
-    },
+  const handleLeaveOnlineRoom = () => {
+    sendWs({ type: "room:leave" });
+    setRoom(null);
+    setOnlineGameState(null);
+    setScreen({ type: "lobby" });
   };
+
+  const handleSendInput = useCallback(
+    (input: PlayerInput) => {
+      sendWs({ type: "game:input", input });
+    },
+    [sendWs]
+  );
+
+  const handleCreateQuizRoom = () => {
+    setErrorMessage(null);
+    ensureSocketConnected(() => {
+      sendWs({ type: "quiz:create", name: playerName });
+    });
+  };
+
+  const handleJoinQuizRoom = (code: string) => {
+    setErrorMessage(null);
+    ensureSocketConnected(() => {
+      sendWs({ type: "quiz:join", code, name: playerName });
+    });
+  };
+
+  const handleStartQuizRoom = (count: number) => {
+    sendWs({ type: "quiz:start", count });
+  };
+
+  const handleAnswerQuizRoom = (optionIndex: number) => {
+    sendWs({ type: "quiz:answer", optionIndex });
+  };
+
+  const handleLeaveQuizRoom = () => {
+    sendWs({ type: "quiz:leave" });
+    setQuizRoom(null);
+  };
+
+  if (screen.type === "local_match") {
+    return (
+      <MatchArenaView
+        kind={screen.kind}
+        playerName={playerName}
+        playerNumber={playerNumber}
+        localMode={screen.mode}
+        withGoalies={screen.withGoalies}
+        powerUpsEnabled={screen.powerUpsEnabled}
+        tieBreaker={screen.tieBreaker}
+        appearance={screen.appearance}
+        durationSec={screen.durationSec}
+        botDifficulty={screen.difficulty}
+        onLeaveMatch={() => setScreen({ type: "lobby" })}
+      />
+    );
+  }
+
+  if (screen.type === "online_room" && room) {
+    const me = room.members.find((m) => m.id === clientId);
+    const isHost = Boolean(me?.isHost);
+
+    if (onlineGameState && onlineGameState.phase !== "LOBBY") {
+      return (
+        <MatchArenaView
+          kind="online"
+          onlineState={onlineGameState}
+          localClientId={clientId}
+          isHost={isHost}
+          pingMs={pingMs}
+          recentChat={room.chat}
+          onSendInput={handleSendInput}
+          onSendReaction={(text) =>
+            sendWs({ type: "chat:send", text, isReaction: true })
+          }
+          onOnlineRematch={() => sendWs({ type: "room:rematch" })}
+          onLeaveMatch={handleLeaveOnlineRoom}
+        />
+      );
+    }
+
+    return (
+      <OnlineRoomView
+        room={room}
+        clientId={clientId}
+        pingMs={pingMs}
+        errorMessage={errorMessage}
+        onSwitchTeam={(team: Team | "spectator") =>
+          sendWs({ type: "room:switch_team", team })
+        }
+        onUpdateSettings={(settings) =>
+          sendWs({ type: "room:update_settings", ...settings })
+        }
+        onStartMatch={(fillBots) => sendWs({ type: "room:start", fillBots })}
+        onSendChat={(text, isReaction) =>
+          sendWs({ type: "chat:send", text, isReaction })
+        }
+        onLeaveRoom={handleLeaveOnlineRoom}
+      />
+    );
+  }
 
   return (
-    <div className="min-h-screen flex flex-col bg-[#F7F8FA] text-slate-900 dark:bg-[#0B0D12] dark:text-slate-100">
-      {/* Sticky Top Bar — 3-zone contract on desktop, compact 44px on mobile */}
-      <header className="sticky top-0 z-30 bg-white/90 dark:bg-[#0B0D12]/90 backdrop-blur-md border-b border-slate-200/80 dark:border-slate-800/80">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 h-11 md:h-16 flex items-center justify-between gap-8">
-          {/* Zone 1: Single-line Brand Wordmark */}
-          <button
-            type="button"
-            onClick={() => setActiveTab("dialogue")}
-            className="text-lg font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap shrink-0 font-display text-left"
-          >
-            OzzyLive
-          </button>
-
-          {/* Zone 2: Desktop Single-line Navigation */}
-          <nav
-            aria-label="Navigation principale"
-            className="hidden md:flex items-center gap-7"
-          >
-            {NAV_ITEMS.map((item) => {
-              const isActive = activeTab === item.id;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => setActiveTab(item.id)}
-                  className={`py-2 text-sm font-medium transition-colors whitespace-nowrap shrink-0 border-b-2 ${
-                    isActive
-                      ? "border-blue-600 text-slate-900 dark:text-white"
-                      : "border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white"
-                  }`}
-                >
-                  {item.label}
-                </button>
-              );
-            })}
-          </nav>
-
-          {/* Zone 3: Single Header Action */}
-          <div className="flex items-center shrink-0">
-            <button
-              type="button"
-              onClick={() => setIsDark((d) => !d)}
-              aria-label={isDark ? "Passer en mode clair" : "Passer en mode sombre"}
-              className="min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center gap-2 whitespace-nowrap shrink-0 transition-colors"
-            >
-              {isDark ? (
-                <>
-                  <Sun className="w-4 h-4 text-amber-400" />
-                  <span className="hidden sm:inline">Clair</span>
-                </>
-              ) : (
-                <>
-                  <Moon className="w-4 h-4 text-slate-600" />
-                  <span className="hidden sm:inline">Sombre</span>
-                </>
-              )}
-            </button>
-          </div>
-        </div>
-      </header>
-
-      {/* Main Content Container */}
-      <main className="flex-1 w-full max-w-7xl mx-auto px-4 sm:px-6 pt-5 pb-24 md:py-8 space-y-5">
-        <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3 sm:gap-6">
-          <div className="max-w-2xl space-y-1">
-            <h1 className="text-xl sm:text-2xl lg:text-3xl font-bold tracking-tight text-slate-900 dark:text-white text-balance">
-              {pageHeading[activeTab].title}
-            </h1>
-            <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 leading-relaxed">
-              {pageHeading[activeTab].subtitle}
-            </p>
-          </div>
-          <div className="shrink-0">
-            <PWAInstallButton />
-          </div>
-        </div>
-
-        {!isOnline && (
-          <div
-            role="status"
-            className="flex items-start gap-3 rounded-2xl border border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/35 px-4 py-3 text-xs sm:text-sm text-amber-900 dark:text-amber-100"
-          >
-            <WifiOff className="w-4 h-4 shrink-0 mt-0.5 text-amber-700 dark:text-amber-400" />
-            <p className="leading-relaxed">
-              <strong>Mode hors-ligne actif :</strong> vos vocaux enregistrés, l&apos;historique, les exports (.WAV / .SRT), la mémoire de traduction, le guide de phrases et la voix de l&apos;appareil continuent de fonctionner sans connexion internet.
-            </p>
-          </div>
-        )}
-
-        {activeTab === "dialogue" && (
-          <DialogueTranslatorView onSaveSession={handleSaveSession} />
-        )}
-        {activeTab === "live" && (
-          <LiveTranslatorView onSaveSession={handleSaveSession} />
-        )}
-        {activeTab === "video-studio" && <PhotoToVideoView />}
-        {activeTab === "history" && (
-          <HistoryView
-            sessions={sessions}
-            onDeleteSession={handleDeleteSession}
-          />
-        )}
-      </main>
-
-      {/* Quiet Desktop Footer */}
-      <footer className="hidden md:block border-t border-slate-200/80 dark:border-slate-800/80 py-5">
-        <div className="max-w-7xl mx-auto px-6 flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
-          <span>OzzyLive · jboy Ozzy</span>
-          <span>Traduction vocale · Sous-titrage automatique · Animation vidéo</span>
-        </div>
-      </footer>
-
-      {/* Mobile Fixed Bottom Thumb Navigation (56px height) */}
-      <nav
-        aria-label="Navigation mobile"
-        className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 dark:bg-[#131722]/95 backdrop-blur-md border-t border-slate-200/80 dark:border-slate-800/80 pb-safe"
-      >
-        <div className="grid grid-cols-4 h-14 items-center">
-          {NAV_ITEMS.map((item) => {
-            const Icon = item.icon;
-            const isActive = activeTab === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => setActiveTab(item.id)}
-                className={`h-full flex flex-col items-center justify-center gap-0.5 transition-colors ${
-                  isActive
-                    ? "text-blue-600 dark:text-blue-400"
-                    : "text-slate-500 dark:text-slate-400"
-                }`}
-              >
-                <Icon className="w-5 h-5" />
-                <span className="text-[10px] font-medium tracking-tight whitespace-nowrap">
-                  {item.mobileLabel}
-                </span>
-              </button>
-            );
-          })}
-        </div>
-      </nav>
-    </div>
+    <LobbyView
+      playerName={playerName}
+      playerNumber={playerNumber}
+      onChangeProfile={handleProfileChange}
+      errorMessage={errorMessage}
+      onCreateRoom={handleCreateRoom}
+      onJoinRoom={handleJoinRoom}
+      onStartLocalMatch={(opts) =>
+        setScreen({
+          type: "local_match",
+          kind: opts.kind,
+          mode: opts.mode,
+          withGoalies: opts.withGoalies,
+          powerUpsEnabled: opts.powerUpsEnabled,
+          tieBreaker: opts.tieBreaker,
+          appearance: opts.appearance,
+          durationSec: opts.durationSec,
+          difficulty: opts.difficulty,
+        })
+      }
+      quizRoom={quizRoom}
+      clientId={clientId}
+      onCreateQuizRoom={handleCreateQuizRoom}
+      onJoinQuizRoom={handleJoinQuizRoom}
+      onStartQuizRoom={handleStartQuizRoom}
+      onAnswerQuizRoom={handleAnswerQuizRoom}
+      onLeaveQuizRoom={handleLeaveQuizRoom}
+    />
   );
 }

@@ -1,869 +1,992 @@
 import "dotenv/config";
 import express from "express";
+import fs from "fs";
 import http from "http";
 import path from "path";
 import { fileURLToPath } from "url";
 import { WebSocketServer, WebSocket } from "ws";
 import {
-  GoogleGenAI,
-  LiveServerMessage,
-  Modality,
-  ThinkingLevel,
-  Type,
-} from "@google/genai";
+  createMatchState,
+  createPitchPlayer,
+  DEFAULT_APPEARANCE,
+  EMPTY_INPUT,
+  getPenaltyWinner,
+  stepGameState,
+  switchControlledPlayer,
+} from "./src/game/engine.ts";
+import type {
+  ChatEntry,
+  GameState,
+  LeaderboardEntry,
+  MatchAppearance,
+  MatchMode,
+  PitchPlayer,
+  PlayerInput,
+  RoomMember,
+  RoomSummary,
+  StadiumTheme,
+  Team,
+  TieBreakerMode,
+} from "./src/game/types.ts";
+import { getTierTimeLimitSec, pickProgressiveQuizSet } from "./src/quiz/quizEngine.ts";
+import type { QuizQuestion } from "./src/quiz/footballDatabase.ts";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
+const DATA_DIR = path.resolve(__dirname, ".data");
+const LEADERBOARD_FILE = path.join(DATA_DIR, "leaderboard.json");
 
-function getAiClient() {
-  return new GoogleGenAI({
-    apiKey: process.env.GEMINI_API_KEY,
-    httpOptions: {
-      headers: {
-        "User-Agent": "aistudio-build",
-      },
-    },
-  });
+const ROOM_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+
+interface Room {
+  code: string;
+  name: string;
+  mode: MatchMode;
+  withGoalies: boolean;
+  powerUpsEnabled: boolean;
+  tieBreaker: TieBreakerMode;
+  appearance: MatchAppearance;
+  durationSec: number;
+  isPublic: boolean;
+  members: Map<string, RoomMember>;
+  sockets: Map<string, WebSocket>;
+  inputs: Record<string, PlayerInput>;
+  prevSwitch: Record<string, boolean>;
+  chat: ChatEntry[];
+  gameState: GameState | null;
+  recordedFinish: boolean;
+  createdAt: number;
 }
 
-// Live API, gemini-3.5-transcribe, and Gemini 3.8 TTS require v1beta on @google/genai >= 3.0.0
-function getV1BetaAiClient() {
-  return new GoogleGenAI({
-    apiKey: process.env.GEMINI_API_KEY,
-    apiVersion: "v1beta",
-    httpOptions: {
-      headers: {
-        "User-Agent": "aistudio-build",
-      },
-    },
-  });
+interface QuizPlayerState {
+  id: string;
+  name: string;
+  score: number;
+  streak: number;
+  answeredIndex: number | null;
+  lastPointsEarned: number;
+  isHost: boolean;
 }
 
-const v1BetaAi = getV1BetaAiClient();
+interface QuizRoom {
+  code: string;
+  phase: "LOBBY" | "QUESTION" | "REVEAL" | "FINISHED";
+  players: Map<string, QuizPlayerState>;
+  sockets: Map<string, WebSocket>;
+  questions: QuizQuestion[];
+  questionIndex: number;
+  timeRemaining: number;
+  revealTimer: number;
+}
 
-function extractErrorText(err: unknown): string {
-  if (err instanceof Error) return err.message;
-  if (typeof err === "string") return err;
-  if (err && typeof err === "object") {
-    const obj = err as Record<string, unknown>;
-    if (typeof obj.message === "string") return obj.message;
-    if (obj.error && typeof obj.error === "object") {
-      const inner = obj.error as Record<string, unknown>;
-      if (typeof inner.message === "string") return inner.message;
+const rooms = new Map<string, Room>();
+const quizRooms = new Map<string, QuizRoom>();
+const socketToClient = new Map<
+  WebSocket,
+  { clientId: string; roomCode: string | null; quizCode: string | null }
+>();
+
+function sanitizeName(raw: unknown, fallback = "Joueur"): string {
+  if (typeof raw !== "string") return fallback;
+  const cleaned = raw.replace(/[<>]/g, "").trim().slice(0, 18);
+  return cleaned || fallback;
+}
+
+function sanitizeRoomName(raw: unknown, fallback = "Stade Match"): string {
+  if (typeof raw !== "string") return fallback;
+  const cleaned = raw.replace(/[<>]/g, "").trim().slice(0, 28);
+  return cleaned || fallback;
+}
+
+function sanitizeColor(raw: unknown, fallback: string): string {
+  if (typeof raw !== "string") return fallback;
+  return /^#[0-9A-Fa-f]{6}$/.test(raw) ? raw : fallback;
+}
+
+function sanitizeStadium(raw: unknown): StadiumTheme {
+  if (raw === "street" || raw === "snow") return raw;
+  return "classic";
+}
+
+function sanitizeMode(raw: unknown): MatchMode {
+  if (raw === "2v2" || raw === "3v3") return raw;
+  return "1v1";
+}
+
+function maxPlayersPerTeam(mode: MatchMode): number {
+  return mode === "3v3" ? 3 : mode === "2v2" ? 2 : 1;
+}
+
+function clampJerseyNumber(raw: unknown): number {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return 10;
+  return Math.max(1, Math.min(99, Math.round(n)));
+}
+
+function generateRoomCode(): string {
+  for (let attempt = 0; attempt < 20; attempt++) {
+    let code = "";
+    for (let i = 0; i < 4; i++) {
+      code += ROOM_CODE_ALPHABET[Math.floor(Math.random() * ROOM_CODE_ALPHABET.length)];
     }
-    try {
-      return JSON.stringify(err);
-    } catch {
-      return "Erreur inconnue";
-    }
+    if (!rooms.has(code) && !quizRooms.has(code)) return code;
   }
-  return String(err);
+  return `F${Math.floor(100 + Math.random() * 899)}`;
 }
 
-function formatGeminiError(err: unknown): { status: number; message: string; code?: string } {
-  const raw = extractErrorText(err);
-  const statusMatch = raw.match(/\b(400|401|403|404|429|500|503)\b/);
-  const status = statusMatch ? Number(statusMatch[1]) : 500;
+function serializeQuizRoom(qRoom: QuizRoom) {
+  const currentQ = qRoom.questions[qRoom.questionIndex] || null;
+  const safeQuestion = currentQ
+    ? {
+        id: currentQ.id,
+        tier: currentQ.tier,
+        category: currentQ.category,
+        prompt: currentQ.prompt,
+        options: currentQ.options,
+        ...(qRoom.phase === "REVEAL" || qRoom.phase === "FINISHED"
+          ? {
+              correctIndex: currentQ.correctIndex,
+              explanation: currentQ.explanation,
+            }
+          : {}),
+      }
+    : null;
 
-  if (raw.includes("PERMISSION_DENIED") || raw.includes("API_KEY_INVALID") || status === 403) {
-    return {
-      status: 403,
-      code: "PERMISSION_DENIED",
-      message:
-        "Accès refusé par l'API Gemini. Vérifiez la clé API (ou sélectionnez une clé facturable pour la vidéo) dans Settings > Secrets.",
-    };
-  }
-  if (raw.includes("RESOURCE_EXHAUSTED") || status === 429) {
-    return {
-      status: 429,
-      code: "RESOURCE_EXHAUSTED",
-      message:
-        "Quota atteint ou modèle réservé à une clé API payante. Activez une clé facturable dans Settings > Secrets.",
-    };
-  }
   return {
-    status,
-    message: raw || "Erreur lors de la communication avec Gemini.",
+    code: qRoom.code,
+    phase: qRoom.phase,
+    questionIndex: qRoom.questionIndex,
+    totalQuestions: qRoom.questions.length,
+    timeRemaining: Math.ceil(qRoom.timeRemaining),
+    question: safeQuestion,
+    players: Array.from(qRoom.players.values()).sort((a, b) => b.score - a.score),
   };
 }
 
-function isTransientGeminiError(err: unknown): boolean {
-  const raw = extractErrorText(err);
-  return (
-    raw.includes("503") ||
-    raw.includes("500") ||
-    raw.includes("429") ||
-    raw.includes("UNAVAILABLE") ||
-    raw.includes("RESOURCE_EXHAUSTED") ||
-    raw.includes("ECONNRESET") ||
-    raw.includes("ETIMEDOUT") ||
-    raw.includes("fetch failed")
-  );
-}
-
-async function withRetry<T>(
-  fn: () => Promise<T>,
-  maxRetries = 1,
-  baseDelayMs = 600
-): Promise<T> {
-  let lastErr: unknown;
-  for (let attempt = 0; attempt <= maxRetries; attempt++) {
-    try {
-      return await fn();
-    } catch (err) {
-      lastErr = err;
-      if (attempt < maxRetries && isTransientGeminiError(err)) {
-        await new Promise((r) => setTimeout(r, baseDelayMs * (attempt + 1)));
-        continue;
-      }
-      throw err;
+function broadcastQuizRoom(qRoom: QuizRoom, type = "quiz:state"): void {
+  const payload = JSON.stringify({ type, quizRoom: serializeQuizRoom(qRoom) });
+  for (const ws of qRoom.sockets.values()) {
+    if (ws.readyState === WebSocket.OPEN && ws.bufferedAmount < 65536) {
+      ws.send(payload);
     }
   }
-  throw lastErr;
 }
 
-function normalizeAudioMimeType(mimeType?: string, fileName?: string): string {
-  const lower = (mimeType || "").toLowerCase().split(";")[0].trim();
-  const ext = (fileName || "").toLowerCase().split(".").pop() || "";
-
-  if (lower === "audio/x-m4a" || lower === "audio/m4a" || lower === "video/mp4" || ext === "m4a" || ext === "mp4") {
-    return "audio/mp4";
+function removeClientFromQuiz(clientId: string, quizCode: string): void {
+  const qRoom = quizRooms.get(quizCode);
+  if (!qRoom) return;
+  const leaving = qRoom.players.get(clientId);
+  qRoom.players.delete(clientId);
+  qRoom.sockets.delete(clientId);
+  if (qRoom.players.size === 0) {
+    quizRooms.delete(quizCode);
+    return;
   }
-  if (lower === "audio/x-wav" || ext === "wav") {
-    return "audio/wav";
+  if (leaving?.isHost) {
+    const nextHost = qRoom.players.values().next().value;
+    if (nextHost) nextHost.isHost = true;
   }
-  if (lower === "audio/mpeg" || ext === "mp3") {
-    return "audio/mp3";
-  }
-  if (lower === "video/webm" || lower === "audio/webm" || ext === "webm") {
-    return "audio/webm";
-  }
-  if (
-    lower === "audio/ogg" ||
-    lower === "application/ogg" ||
-    lower === "audio/opus" ||
-    ext === "ogg" ||
-    ext === "oga" ||
-    ext === "opus"
-  ) {
-    return "audio/ogg";
-  }
-  if (lower === "audio/aac" || ext === "aac") {
-    return "audio/aac";
-  }
-  if (lower === "audio/3gpp" || ext === "3gp" || ext === "amr") {
-    return "audio/3gpp";
-  }
-  if (lower.startsWith("audio/")) {
-    return lower;
-  }
-  return "audio/mp3";
+  broadcastQuizRoom(qRoom);
 }
 
-const ALLOWED_TTS_VOICES = [
-  "Kore",
-  "Zephyr",
-  "Aoede",
-  "Leda",
-  "Puck",
-  "Charon",
-  "Fenrir",
-  "Orus",
-];
-
-async function synthesizeHumanSpeech(params: {
-  text: string;
-  voiceName?: string;
-  voiceStyle?: string;
-  speakerName?: string;
-}): Promise<string | undefined> {
-  const selectedVoice = ALLOWED_TTS_VOICES.includes(params.voiceName || "")
-    ? params.voiceName!
-    : "Zephyr";
-
-  const effectiveStyle =
-    params.voiceStyle?.trim() ||
-    "Warm, spontaneous human voice recording a relaxed WhatsApp voice note to a friend. Natural breathing, expressive conversational cadence, never stiff or robotic.";
-
-  const buildRequest = (model: string) =>
-    v1BetaAi.models.generateContent({
-      model,
-      contents: [
-        {
-          role: "user",
-          parts: [
-            {
-              text: params.text,
-              speechMetadata: {
-                ...(params.speakerName ? { speaker: params.speakerName } : {}),
-                style: effectiveStyle,
-              },
-            },
-          ],
-        },
-      ],
-      config: {
-        responseModalities: ["AUDIO"],
-        speechConfig: {
-          voiceConfig: {
-            prebuiltVoiceConfig: { voiceName: selectedVoice },
-          },
-        },
-      },
-    });
-
+function loadLeaderboard(): LeaderboardEntry[] {
   try {
-    const resp = await withRetry(() => buildRequest("gemini-3.8-flash-tts"), 1, 500);
-    const data = resp.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
-    if (data) return data;
-  } catch (err) {
-    const raw = extractErrorText(err);
-    // Retry with gemini-3.8-flash-lite-tts on quota/high-demand/transient errors
-    if (
-      !raw.includes("429") &&
-      !raw.includes("503") &&
-      !raw.includes("500") &&
-      !raw.includes("UNAVAILABLE") &&
-      !raw.includes("RESOURCE_EXHAUSTED") &&
-      !raw.includes("NOT_FOUND")
-    ) {
-      throw err;
+    if (!fs.existsSync(LEADERBOARD_FILE)) return [];
+    const raw = fs.readFileSync(LEADERBOARD_FILE, "utf-8");
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+let leaderboard: LeaderboardEntry[] = loadLeaderboard();
+
+function saveLeaderboard(): void {
+  try {
+    if (!fs.existsSync(DATA_DIR)) {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+    }
+    fs.writeFileSync(LEADERBOARD_FILE, JSON.stringify(leaderboard.slice(0, 200), null, 2));
+  } catch {
+    // Non-fatal if filesystem is read-only
+  }
+}
+
+function recordMatchToLeaderboard(room: Room): void {
+  const state = room.gameState;
+  if (!state || room.recordedFinish) return;
+  room.recordedFinish = true;
+
+  let winningTeam: Team | null = null;
+  if (state.scoreBlue > state.scoreRed) winningTeam = "blue";
+  else if (state.scoreRed > state.scoreBlue) winningTeam = "red";
+  else winningTeam = getPenaltyWinner(state.penalty);
+
+  if (!winningTeam) return;
+
+  const now = Date.now();
+  const creditedNames = new Set<string>();
+
+  for (const player of state.players) {
+    if (player.isGoalie) continue;
+    const ownerId = player.ownerClientId;
+    if (player.isBot && !ownerId) continue;
+
+    // Credit by member name if human
+    const member = ownerId ? room.members.get(ownerId) : room.members.get(player.id);
+    const displayName = member ? member.name : player.isBot ? null : player.name;
+    if (!displayName) continue;
+
+    const key = displayName.toLowerCase();
+    if (creditedNames.has(key)) continue;
+    creditedNames.add(key);
+
+    let entry = leaderboard.find((e) => e.name.toLowerCase() === key);
+    if (!entry) {
+      entry = {
+        name: displayName,
+        wins: 0,
+        losses: 0,
+        goals: 0,
+        matches: 0,
+        lastPlayed: now,
+      };
+      leaderboard.push(entry);
+    }
+
+    const totalPlayerGoals = state.players
+      .filter((p) => (p.ownerClientId === member?.id || p.id === member?.id) && !p.isGoalie)
+      .reduce((acc, p) => acc + p.goals, 0);
+
+    entry.matches += 1;
+    entry.goals += totalPlayerGoals;
+    entry.lastPlayed = now;
+    if (player.team === winningTeam) {
+      entry.wins += 1;
+    } else {
+      entry.losses += 1;
     }
   }
 
-  const liteAllowed = ["Kore", "Zephyr", "Puck", "Charon", "Fenrir"];
-  const liteVoice = liteAllowed.includes(selectedVoice) ? selectedVoice : "Zephyr";
-  const fallbackResp = await withRetry(
-    () =>
-      v1BetaAi.models.generateContent({
-        model: "gemini-3.8-flash-lite-tts",
-        contents: [
-          {
-            role: "user",
-            parts: [
-              {
-                text: params.text,
-                speechMetadata: {
-                  style: effectiveStyle,
-                },
-              },
-            ],
-          },
-        ],
-        config: {
-          responseModalities: ["AUDIO"],
-          speechConfig: {
-            voiceConfig: {
-              prebuiltVoiceConfig: { voiceName: liteVoice },
-            },
-          },
-        },
-      }),
-    1,
-    500
-  );
-  return fallbackResp.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+  leaderboard.sort((a, b) => {
+    if (b.wins !== a.wins) return b.wins - a.wins;
+    if (b.goals !== a.goals) return b.goals - a.goals;
+    return b.matches - a.matches;
+  });
+
+  saveLeaderboard();
+}
+
+function sendJson(ws: WebSocket | undefined, payload: Record<string, unknown>): void {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  if (ws.bufferedAmount > 65536) return;
+  ws.send(JSON.stringify(payload));
+}
+
+function broadcastRoom(room: Room, payload: Record<string, unknown>): void {
+  const serialized = JSON.stringify(payload);
+  for (const ws of room.sockets.values()) {
+    if (ws.readyState === WebSocket.OPEN && ws.bufferedAmount < 65536) {
+      ws.send(serialized);
+    }
+  }
+}
+
+function serializeRoomSnapshot(room: Room) {
+  return {
+    code: room.code,
+    name: room.name,
+    mode: room.mode,
+    withGoalies: room.withGoalies,
+    powerUpsEnabled: room.powerUpsEnabled,
+    tieBreaker: room.tieBreaker,
+    appearance: room.appearance,
+    durationSec: room.durationSec,
+    isPublic: room.isPublic,
+    members: Array.from(room.members.values()),
+    chat: room.chat.slice(-40),
+    gameState: room.gameState,
+  };
+}
+
+function getRoomSummary(room: Room): RoomSummary {
+  const maxPerTeam = maxPlayersPerTeam(room.mode);
+  const activeCount = Array.from(room.members.values()).filter(
+    (m) => m.team !== "spectator"
+  ).length;
+  return {
+    code: room.code,
+    name: room.name,
+    mode: room.mode,
+    withGoalies: room.withGoalies,
+    powerUpsEnabled: room.powerUpsEnabled,
+    tieBreaker: room.tieBreaker,
+    stadium: room.appearance.stadium,
+    durationSec: room.durationSec,
+    phase: room.gameState?.phase || "LOBBY",
+    playerCount: activeCount,
+    maxPlayers: maxPerTeam * 2,
+    scoreBlue: room.gameState?.scoreBlue ?? 0,
+    scoreRed: room.gameState?.scoreRed ?? 0,
+  };
+}
+
+function assignTeamSlot(room: Room): Team | "spectator" {
+  const maxPerTeam = maxPlayersPerTeam(room.mode);
+  const members = Array.from(room.members.values());
+  const blueCount = members.filter((m) => m.team === "blue").length;
+  const redCount = members.filter((m) => m.team === "red").length;
+
+  if (blueCount <= redCount && blueCount < maxPerTeam) return "blue";
+  if (redCount < maxPerTeam) return "red";
+  if (blueCount < maxPerTeam) return "blue";
+  return "spectator";
+}
+
+function removeClientFromRoom(clientId: string, roomCode: string): void {
+  const room = rooms.get(roomCode);
+  if (!room) return;
+
+  const member = room.members.get(clientId);
+  room.members.delete(clientId);
+  room.sockets.delete(clientId);
+  delete room.inputs[clientId];
+  delete room.prevSwitch[clientId];
+
+  if (room.members.size === 0) {
+    rooms.delete(roomCode);
+    return;
+  }
+
+  if (member?.isHost) {
+    const nextHost = room.members.values().next().value;
+    if (nextHost) {
+      nextHost.isHost = true;
+    }
+  }
+
+  if (room.gameState && room.gameState.phase !== "LOBBY" && room.gameState.phase !== "FINISHED") {
+    for (const p of room.gameState.players) {
+      if (p.ownerClientId === clientId || p.id === clientId) {
+        p.isBot = true;
+        p.ownerClientId = undefined;
+        if (!p.name.includes("(IA)")) p.name = `${p.name} (IA)`;
+      }
+    }
+  }
+
+  broadcastRoom(room, {
+    type: "room:snapshot",
+    room: serializeRoomSnapshot(room),
+  });
+}
+
+function buildMatchPlayersForRoom(room: Room, fillBots: boolean): PitchPlayer[] {
+  const maxPerTeam = maxPlayersPerTeam(room.mode);
+  const players: PitchPlayer[] = [];
+
+  for (const member of room.members.values()) {
+    if (member.team === "blue" || member.team === "red") {
+      players.push(
+        createPitchPlayer({
+          id: member.id,
+          name: member.name,
+          number: member.number,
+          team: member.team,
+          isBot: false,
+          isGoalie: false,
+          ownerClientId: member.id,
+        })
+      );
+    }
+  }
+
+  if (fillBots) {
+    const blueCount = players.filter((p) => p.team === "blue").length;
+    const redCount = players.filter((p) => p.team === "red").length;
+
+    for (let i = blueCount; i < maxPerTeam; i++) {
+      players.push(
+        createPitchPlayer({
+          id: `bot-blue-${i + 1}`,
+          name: `Bot Bleu ${i + 1}`,
+          number: 4 + i * 3,
+          team: "blue",
+          isBot: true,
+          isGoalie: false,
+        })
+      );
+    }
+    for (let i = redCount; i < maxPerTeam; i++) {
+      players.push(
+        createPitchPlayer({
+          id: `bot-red-${i + 1}`,
+          name: `Bot Rouge ${i + 1}`,
+          number: 5 + i * 3,
+          team: "red",
+          isBot: true,
+          isGoalie: false,
+        })
+      );
+    }
+  }
+
+  return players;
+}
+
+function sanitizeInput(raw: unknown): PlayerInput {
+  if (!raw || typeof raw !== "object") return { ...EMPTY_INPUT };
+  const r = raw as Record<string, unknown>;
+  const ax = typeof r.ax === "number" && Number.isFinite(r.ax) ? Math.max(-1, Math.min(1, r.ax)) : undefined;
+  const ay = typeof r.ay === "number" && Number.isFinite(r.ay) ? Math.max(-1, Math.min(1, r.ay)) : undefined;
+  return {
+    up: Boolean(r.up),
+    down: Boolean(r.down),
+    left: Boolean(r.left),
+    right: Boolean(r.right),
+    sprint: Boolean(r.sprint),
+    kickHeld: Boolean(r.kickHeld),
+    passPressed: Boolean(r.passPressed),
+    slidePressed: Boolean(r.slidePressed),
+    switchPressed: Boolean(r.switchPressed),
+    ...(ax !== undefined && ay !== undefined ? { ax, ay } : {}),
+  };
 }
 
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: "50mb" }));
+  app.use(express.json());
 
-  // Health endpoint
   app.get("/api/health", (_req, res) => {
-    res.json({ ok: true, hasKey: Boolean(process.env.GEMINI_API_KEY) });
+    res.json({ ok: true, rooms: rooms.size });
   });
 
-  // Fallback redirect if Web Share Target hits server directly without active SW
-  app.post("/share-audio", (_req, res) => {
-    res.redirect(303, "/?shared=1");
+  app.get("/api/rooms", (_req, res) => {
+    const list = Array.from(rooms.values())
+      .filter((r) => r.isPublic)
+      .map(getRoomSummary)
+      .sort((a, b) => b.playerCount - a.playerCount);
+    res.json({ rooms: list });
   });
 
-  // Fast low-latency text translation for live auto-subtitles & dialogue messages
-  app.post("/api/translate-text", async (req, res) => {
-    try {
-      if (!process.env.GEMINI_API_KEY) {
-        res.status(500).json({ error: "Clé API Gemini non configurée sur le serveur." });
-        return;
-      }
-
-      const { text, targetLanguageName, sourceLanguageName } = req.body as {
-        text?: string;
-        targetLanguageName?: string;
-        sourceLanguageName?: string;
-      };
-
-      if (!text || !text.trim() || !targetLanguageName) {
-        res.status(400).json({ error: "Texte et langue cible requis." });
-        return;
-      }
-
-      const ai = getAiClient();
-      const response = await withRetry(
-        () =>
-          ai.models.generateContent({
-            model: "gemini-4-hydrogen",
-            contents: text.trim(),
-            config: {
-              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-              systemInstruction: `Tu es un traducteur conversationnel fidèle et naturel (adapté aux messages vocaux Facebook/Messenger et sous-titres en direct). Traduis le message ${
-                sourceLanguageName && sourceLanguageName !== "Détection auto"
-                  ? `depuis (${sourceLanguageName}) `
-                  : ""
-              }vers (${targetLanguageName}). Réponds UNIQUEMENT avec la traduction finale, sans guillemets, sans explications, sans notes.`,
-            },
-          }),
-        1,
-        300
-      );
-
-      res.json({ translatedText: (response.text ?? "").trim() });
-    } catch (err) {
-      const formatted = formatGeminiError(err);
-      res.status(formatted.status).json({ error: formatted.message, code: formatted.code });
-    }
-  });
-
-  // Transcribe pre-recorded audio (e.g. Facebook/Messenger voice clip) + segment subtitles + translate + optional voice synthesis
-  app.post("/api/transcribe-audio", async (req, res) => {
-    try {
-      if (!process.env.GEMINI_API_KEY) {
-        res.status(500).json({ error: "Clé API Gemini non configurée sur le serveur." });
-        return;
-      }
-
-      const {
-        audioBase64,
-        mimeType,
-        fileName,
-        targetLanguageName,
-        sourceLanguageName,
-        durationSeconds,
-        generateVoiceReply,
-        voiceName,
-        voiceStyle,
-        speakerName,
-      } = req.body as {
-        audioBase64?: string;
-        mimeType?: string;
-        fileName?: string;
-        targetLanguageName?: string;
-        sourceLanguageName?: string;
-        durationSeconds?: number;
-        generateVoiceReply?: boolean;
-        voiceName?: string;
-        voiceStyle?: string;
-        speakerName?: string;
-      };
-
-      if (!audioBase64 || !targetLanguageName) {
-        res.status(400).json({ error: "Fichier audio et langue cible requis." });
-        return;
-      }
-
-      const normalizedMime = normalizeAudioMimeType(mimeType, fileName);
-      const ai = getAiClient();
-      const totalDuration = Math.max(3, Math.round(durationSeconds || 12));
-
-      let rawTranscript = "";
-      let parsed: {
-        detectedLanguage?: string;
-        fullTranslation?: string;
-        segments?: Array<{
-          startSec: number;
-          endSec: number;
-          original: string;
-          translated: string;
-        }>;
-      } = {};
-
-      // Step 1: Dedicated speech transcription via gemini-3.5-transcribe (with retry)
-      try {
-        const transcribeResp = await withRetry(
-          () =>
-            v1BetaAi.models.generateContent({
-              model: "gemini-3.5-transcribe",
-              contents: {
-                parts: [
-                  {
-                    inlineData: {
-                      mimeType: normalizedMime,
-                      data: audioBase64,
-                    },
-                  },
-                  {
-                    text:
-                      sourceLanguageName && sourceLanguageName !== "Détection auto"
-                        ? `Transcris fidèlement l'intégralité de cet enregistrement audio (${sourceLanguageName}) avec la ponctuation naturelle.`
-                        : "Transcris fidèlement l'intégralité de cet enregistrement audio avec la ponctuation naturelle.",
-                  },
-                ],
-              },
-            }),
-          1,
-          500
-        );
-
-        rawTranscript = (transcribeResp.text ?? "").trim();
-        if (!rawTranscript) {
-          res.status(422).json({ error: "Aucune parole détectée dans cet enregistrement audio." });
-          return;
-        }
-
-        // Step 2: Segment into subtitle cues and translate into target language
-        const structuredResp = await withRetry(
-          () =>
-            ai.models.generateContent({
-              model: "gemini-4-hydrogen",
-              contents: `Transcription source (durée totale estimée: ${totalDuration} secondes):\n"""\n${rawTranscript}\n"""\n\nDécoupe ce texte en segments de sous-titres naturels (1 à 2 phrases courtes max par segment, répartis proportionnellement de 0 à ${totalDuration} secondes), détecte la langue source, et traduis chaque segment naturellement vers : ${targetLanguageName}.`,
-              config: {
-                thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-                responseMimeType: "application/json",
-                responseSchema: {
-                  type: Type.OBJECT,
-                  properties: {
-                    detectedLanguage: {
-                      type: Type.STRING,
-                      description: "Nom en français de la langue parlée détectée.",
-                    },
-                    fullTranslation: {
-                      type: Type.STRING,
-                      description: "Traduction complète et fluide du texte entier.",
-                    },
-                    segments: {
-                      type: Type.ARRAY,
-                      items: {
-                        type: Type.OBJECT,
-                        properties: {
-                          startSec: { type: Type.NUMBER },
-                          endSec: { type: Type.NUMBER },
-                          original: { type: Type.STRING },
-                          translated: { type: Type.STRING },
-                        },
-                      },
-                    },
-                  },
-                },
-              },
-            }),
-          1,
-          500
-        );
-
-        parsed = JSON.parse((structuredResp.text ?? "{}").trim()) as typeof parsed;
-      } catch (transcribeErr) {
-        // Fallback to single-pass multimodal gemini-4-hydrogen if gemini-3.5-transcribe hits 503/500/429 high demand
-        if (!isTransientGeminiError(transcribeErr)) {
-          throw transcribeErr;
-        }
-
-        const fallbackResp = await withRetry(
-          () =>
-            ai.models.generateContent({
-              model: "gemini-4-hydrogen",
-              contents: {
-                parts: [
-                  {
-                    inlineData: {
-                      mimeType: normalizedMime,
-                      data: audioBase64,
-                    },
-                  },
-                  {
-                    text: `Écoute cet enregistrement audio (${
-                      sourceLanguageName && sourceLanguageName !== "Détection auto"
-                        ? `langue attendue: ${sourceLanguageName}`
-                        : "détecte la langue"
-                    }, durée estimée: ${totalDuration} secondes). Transcris fidèlement tout ce qui est dit dans fullTranscript, découpe en segments chronologiques et traduis naturellement vers : ${targetLanguageName}.`,
-                  },
-                ],
-              },
-              config: {
-                thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-                responseMimeType: "application/json",
-                responseSchema: {
-                  type: Type.OBJECT,
-                  properties: {
-                    detectedLanguage: {
-                      type: Type.STRING,
-                      description: "Nom en français de la langue parlée détectée.",
-                    },
-                    fullTranscript: {
-                      type: Type.STRING,
-                      description: "Transcription fidèle complète de l'audio.",
-                    },
-                    fullTranslation: {
-                      type: Type.STRING,
-                      description: "Traduction complète et fluide du texte entier.",
-                    },
-                    segments: {
-                      type: Type.ARRAY,
-                      items: {
-                        type: Type.OBJECT,
-                        properties: {
-                          startSec: { type: Type.NUMBER },
-                          endSec: { type: Type.NUMBER },
-                          original: { type: Type.STRING },
-                          translated: { type: Type.STRING },
-                        },
-                      },
-                    },
-                  },
-                },
-              },
-            }),
-          1,
-          500
-        );
-
-        const fbParsed = JSON.parse((fallbackResp.text ?? "{}").trim()) as typeof parsed & {
-          fullTranscript?: string;
-        };
-        rawTranscript = (fbParsed.fullTranscript || "").trim();
-        if (!rawTranscript) {
-          res.status(422).json({ error: "Aucune parole détectée dans cet enregistrement audio." });
-          return;
-        }
-        parsed = fbParsed;
-      }
-
-      const fullTranslation = (parsed.fullTranslation || rawTranscript).trim();
-
-      // Step 3 (Optional): Synthesize natural human voice reply via gemini-3.8-flash-tts
-      let translatedAudioBase64: string | undefined;
-      if (generateVoiceReply && fullTranslation) {
-        try {
-          translatedAudioBase64 = await synthesizeHumanSpeech({
-            text: fullTranslation,
-            voiceName,
-            voiceStyle,
-            speakerName,
-          });
-        } catch {
-          // Do not fail the transcription if optional TTS fails
-        }
-      }
-
-      res.json({
-        detectedLanguage: parsed.detectedLanguage || "Détectée",
-        fullTranscript: rawTranscript,
-        fullTranslation,
-        segments: Array.isArray(parsed.segments) ? parsed.segments : [],
-        translatedAudioBase64,
-        translatedAudioMimeType: translatedAudioBase64 ? "audio/wav" : undefined,
-      });
-    } catch (err) {
-      const formatted = formatGeminiError(err);
-      res.status(formatted.status).json({ error: formatted.message, code: formatted.code });
-    }
-  });
-
-  // Text-to-Speech readout for translated text via gemini-3.8-flash-tts (natural human voice design)
-  app.post("/api/tts", async (req, res) => {
-    try {
-      if (!process.env.GEMINI_API_KEY) {
-        res.status(500).json({ error: "Clé API Gemini non configurée sur le serveur." });
-        return;
-      }
-
-      const { text, voiceName, voiceStyle, speakerName } = req.body as {
-        text?: string;
-        voiceName?: string;
-        voiceStyle?: string;
-        speakerName?: string;
-      };
-
-      if (!text || !text.trim()) {
-        res.status(400).json({ error: "Texte requis pour la synthèse vocale." });
-        return;
-      }
-
-      const base64Audio = await synthesizeHumanSpeech({
-        text: text.trim(),
-        voiceName,
-        voiceStyle,
-        speakerName,
-      });
-
-      if (!base64Audio) {
-        res.status(500).json({ error: "Impossible de générer l'audio vocal." });
-        return;
-      }
-
-      res.json({ audioBase64: base64Audio, mimeType: "audio/wav" });
-    } catch (err) {
-      const formatted = formatGeminiError(err);
-      res.status(formatted.status).json({ error: formatted.message, code: formatted.code });
-    }
-  });
-
-  // Image-to-Video Animation via Interactions API (gemini-omni-1.2-flash)
-  app.post("/api/animate-video", async (req, res) => {
-    try {
-      if (!process.env.GEMINI_API_KEY) {
-        res.status(500).json({ error: "Clé API Gemini non configurée sur le serveur." });
-        return;
-      }
-
-      const { imageBase64, mimeType, prompt, aspectRatio, duration } = req.body as {
-        imageBase64?: string;
-        mimeType?: string;
-        prompt?: string;
-        aspectRatio?: string;
-        duration?: string;
-      };
-
-      if (!imageBase64 || !mimeType) {
-        res.status(400).json({ error: "Veuillez fournir une photo à animer." });
-        return;
-      }
-
-      const normalizedRatio: "16:9" | "9:16" = aspectRatio === "9:16" ? "9:16" : "16:9";
-      const safePrompt =
-        prompt && prompt.trim()
-          ? prompt.trim()
-          : "Subtle cinematic camera movement bringing this scene gently to life, realistic natural motion.";
-
-      const allowedDurations = ["4s", "5s", "6s", "8s", "10s"];
-      const safeDuration = allowedDurations.includes(duration || "") ? duration! : "6s";
-
-      const ai = getAiClient();
-      const interaction = await ai.interactions.create(
-        {
-          model: "gemini-omni-1.2-flash",
-          input: [
-            {
-              type: "image",
-              mime_type: mimeType,
-              data: imageBase64,
-            },
-            {
-              type: "text",
-              text: safePrompt,
-            },
-          ],
-          background: false,
-          store: false,
-          stream: false,
-          response_format: {
-            type: "video",
-            aspect_ratio: normalizedRatio,
-            duration: safeDuration,
-          },
-        },
-        { timeout: 300000 }
-      );
-
-      const videoPart = interaction.output_video;
-      if (!videoPart) {
-        res.status(500).json({ error: "Aucune vidéo n'a été retournée par le modèle." });
-        return;
-      }
-
-      if (videoPart.data) {
-        res.json({
-          videoBase64: videoPart.data,
-          mimeType: videoPart.mime_type || "video/mp4",
-          aspectRatio: normalizedRatio,
-        });
-        return;
-      }
-
-      if (videoPart.uri) {
-        res.json({
-          videoUri: videoPart.uri,
-          mimeType: videoPart.mime_type || "video/mp4",
-          aspectRatio: normalizedRatio,
-        });
-        return;
-      }
-
-      res.status(500).json({ error: "Format de vidéo inattendu retourné par l'API." });
-    } catch (err) {
-      const formatted = formatGeminiError(err);
-      res.status(formatted.status).json({ error: formatted.message, code: formatted.code });
-    }
+  app.get("/api/leaderboard", (_req, res) => {
+    res.json({ entries: leaderboard.slice(0, 20) });
   });
 
   const server = http.createServer(app);
-
-  // WebSocket server for real-time audio translation & live auto-subtitles
   const wss = new WebSocketServer({ noServer: true });
 
   server.on("upgrade", (request, socket, head) => {
     const url = new URL(request.url || "/", `http://${request.headers.host || "localhost"}`);
-    if (url.pathname === "/ws/live") {
+    if (url.pathname === "/ws/game") {
       wss.handleUpgrade(request, socket, head, (ws) => {
         wss.emit("connection", ws, request);
       });
     }
   });
 
-  wss.on("connection", async (clientWs: WebSocket, request) => {
-    const url = new URL(request.url || "/", `http://${request.headers.host || "localhost"}`);
-    const mode = url.searchParams.get("mode") === "transcribe" ? "transcribe" : "translate";
-    const targetLang = url.searchParams.get("targetLang") || "en";
-    const sourceLang = url.searchParams.get("sourceLang") || "auto";
+  wss.on("connection", (ws: WebSocket) => {
+    const clientId = `p_${Math.random().toString(36).slice(2, 10)}`;
+    socketToClient.set(ws, { clientId, roomCode: null, quizCode: null });
+    sendJson(ws, { type: "welcome", clientId });
 
-    if (!process.env.GEMINI_API_KEY) {
-      clientWs.send(
-        JSON.stringify({
-          type: "error",
-          message: "Clé API Gemini manquante dans Settings > Secrets.",
-        })
-      );
-      clientWs.close();
-      return;
-    }
-
-    // Live API requires v1beta on @google/genai >= 3.0.0
-    const liveAi = getV1BetaAiClient();
-    let liveSession: Awaited<ReturnType<typeof liveAi.live.connect>> | null = null;
-    let isClosed = false;
-
-    const sendSafe = (payload: Record<string, unknown>) => {
-      if (clientWs.readyState === WebSocket.OPEN) {
-        clientWs.send(JSON.stringify(payload));
-      }
-    };
-
-    try {
-      if (mode === "translate") {
-        // Dedicated speech-to-speech live translation + live input/output subtitles
-        liveSession = await liveAi.live.connect({
-          model: "gemini-4-live-translate",
-          config: {
-            responseModalities: [Modality.AUDIO],
-            inputAudioTranscription: {},
-            outputAudioTranscription: {},
-            translationConfig: {
-              targetLanguageCode: targetLang,
-              echoTargetLanguage: false,
-            },
-          },
-          callbacks: {
-            onopen: () => {
-              sendSafe({ type: "ready", mode: "translate", targetLang });
-            },
-            onmessage: (message: LiveServerMessage) => {
-              const content = message.serverContent;
-              if (content?.inputTranscription?.text) {
-                sendSafe({
-                  type: "input_transcript",
-                  text: content.inputTranscription.text,
-                });
-              }
-              if (content?.outputTranscription?.text) {
-                sendSafe({
-                  type: "output_transcript",
-                  text: content.outputTranscription.text,
-                });
-              }
-              if (content?.turnComplete) {
-                sendSafe({ type: "turn_complete" });
-              }
-              if (content?.interrupted) {
-                sendSafe({ type: "interrupted" });
-              }
-              for (const part of content?.modelTurn?.parts ?? []) {
-                if (part.inlineData?.data) {
-                  sendSafe({ type: "audio", data: part.inlineData.data });
-                }
-              }
-            },
-            onerror: (err) => {
-              const formatted = formatGeminiError(err);
-              sendSafe({ type: "error", message: formatted.message });
-            },
-            onclose: () => {
-              if (!isClosed) {
-                sendSafe({ type: "closed" });
-              }
-            },
-          },
-        });
-      } else {
-        // Dedicated ultra-fast live auto-subtitling (STT)
-        liveSession = await liveAi.live.connect({
-          model: "gemini-3.5-transcribe-live",
-          config: {
-            responseModalities: [Modality.TEXT],
-            inputAudioTranscription: {
-              languageCodes: sourceLang !== "auto" ? [sourceLang] : [],
-            },
-          },
-          callbacks: {
-            onopen: () => {
-              sendSafe({ type: "ready", mode: "transcribe", sourceLang });
-            },
-            onmessage: (message: LiveServerMessage) => {
-              const content = message.serverContent;
-              if (content?.interimInputTranscription?.text) {
-                sendSafe({
-                  type: "interim_transcript",
-                  text: content.interimInputTranscription.text,
-                });
-              }
-              if (content?.inputTranscription?.text) {
-                sendSafe({
-                  type: "input_transcript",
-                  text: content.inputTranscription.text,
-                  isFinal: true,
-                });
-              }
-              if (content?.turnComplete) {
-                sendSafe({ type: "turn_complete" });
-              }
-            },
-            onerror: (err) => {
-              const formatted = formatGeminiError(err);
-              sendSafe({ type: "error", message: formatted.message });
-            },
-            onclose: () => {
-              if (!isClosed) {
-                sendSafe({ type: "closed" });
-              }
-            },
-          },
-        });
-      }
-    } catch (err) {
-      const formatted = formatGeminiError(err);
-      sendSafe({ type: "error", message: formatted.message });
-      clientWs.close();
-      return;
-    }
-
-    clientWs.on("message", (raw) => {
-      if (!liveSession || isClosed) return;
+    ws.on("message", (raw) => {
+      let msg: Record<string, unknown>;
       try {
-        const msg = JSON.parse(raw.toString()) as { type?: string; data?: string };
-        if (msg.type === "audio" && msg.data) {
-          liveSession.sendRealtimeInput({
-            audio: { data: msg.data, mimeType: "audio/pcm;rate=16000" },
-          });
-        }
+        msg = JSON.parse(raw.toString()) as Record<string, unknown>;
       } catch {
-        // Ignore malformed client chunks
+        return;
+      }
+
+      const session = socketToClient.get(ws);
+      if (!session) return;
+
+      const type = msg.type;
+
+      if (type === "ping") {
+        sendJson(ws, { type: "pong", t: msg.t });
+        return;
+      }
+
+      if (type === "room:create") {
+        if (session.roomCode) {
+          removeClientFromRoom(session.clientId, session.roomCode);
+          session.roomCode = null;
+        }
+
+        if (rooms.size >= 80) {
+          sendJson(ws, { type: "error", message: "Nombre maximal de salons atteint." });
+          return;
+        }
+
+        const code = generateRoomCode();
+        const mode = sanitizeMode(msg.mode);
+        const withGoalies = msg.withGoalies !== false;
+        const powerUpsEnabled = Boolean(msg.powerUpsEnabled);
+        const tieBreaker: TieBreakerMode =
+          msg.tieBreaker === "golden_goal" ? "golden_goal" : "penalties";
+        const appearanceObj = (msg.appearance as Record<string, unknown>) || {};
+        const appearance: MatchAppearance = {
+          stadium: sanitizeStadium(appearanceObj.stadium),
+          blueColor: sanitizeColor(appearanceObj.blueColor, DEFAULT_APPEARANCE.blueColor),
+          redColor: sanitizeColor(appearanceObj.redColor, DEFAULT_APPEARANCE.redColor),
+        };
+        const durationSec = [90, 120, 180].includes(Number(msg.durationSec))
+          ? Number(msg.durationSec)
+          : 120;
+        const isPublic = msg.isPublic !== false;
+        const playerName = sanitizeName(msg.name, "jboy Ozzy");
+        const roomName = sanitizeRoomName(msg.roomName, `Match de ${playerName}`);
+        const number = clampJerseyNumber(msg.number);
+
+        const room: Room = {
+          code,
+          name: roomName,
+          mode,
+          withGoalies,
+          powerUpsEnabled,
+          tieBreaker,
+          appearance,
+          durationSec,
+          isPublic,
+          members: new Map(),
+          sockets: new Map(),
+          inputs: {},
+          prevSwitch: {},
+          chat: [],
+          gameState: null,
+          recordedFinish: false,
+          createdAt: Date.now(),
+        };
+
+        const member: RoomMember = {
+          id: session.clientId,
+          name: playerName,
+          number,
+          team: "blue",
+          ready: true,
+          isHost: true,
+        };
+
+        room.members.set(session.clientId, member);
+        room.sockets.set(session.clientId, ws);
+        room.inputs[session.clientId] = { ...EMPTY_INPUT };
+        room.prevSwitch[session.clientId] = false;
+        rooms.set(code, room);
+        session.roomCode = code;
+
+        sendJson(ws, {
+          type: "room:joined",
+          clientId: session.clientId,
+          room: serializeRoomSnapshot(room),
+        });
+        return;
+      }
+
+      if (type === "room:join") {
+        const rawCode = typeof msg.code === "string" ? msg.code.trim().toUpperCase() : "";
+        const targetRoom = rooms.get(rawCode);
+        if (!targetRoom) {
+          sendJson(ws, { type: "error", message: `Aucun salon trouvé avec le code « ${rawCode} ».` });
+          return;
+        }
+
+        if (session.roomCode) {
+          removeClientFromRoom(session.clientId, session.roomCode);
+          session.roomCode = null;
+        }
+
+        const playerName = sanitizeName(msg.name, "Joueur");
+        const number = clampJerseyNumber(msg.number);
+        const assignedTeam = assignTeamSlot(targetRoom);
+
+        const member: RoomMember = {
+          id: session.clientId,
+          name: playerName,
+          number,
+          team: assignedTeam,
+          ready: assignedTeam !== "spectator",
+          isHost: false,
+        };
+
+        targetRoom.members.set(session.clientId, member);
+        targetRoom.sockets.set(session.clientId, ws);
+        targetRoom.inputs[session.clientId] = { ...EMPTY_INPUT };
+        targetRoom.prevSwitch[session.clientId] = false;
+        session.roomCode = targetRoom.code;
+
+        sendJson(ws, {
+          type: "room:joined",
+          clientId: session.clientId,
+          room: serializeRoomSnapshot(targetRoom),
+        });
+
+        broadcastRoom(targetRoom, {
+          type: "room:snapshot",
+          room: serializeRoomSnapshot(targetRoom),
+        });
+        return;
+      }
+
+      if (type === "room:leave") {
+        if (session.roomCode) {
+          removeClientFromRoom(session.clientId, session.roomCode);
+          session.roomCode = null;
+        }
+        sendJson(ws, { type: "room:left" });
+        return;
+      }
+
+      if (type === "quiz:create") {
+        if (session.quizCode) {
+          removeClientFromQuiz(session.clientId, session.quizCode);
+          session.quizCode = null;
+        }
+        const code = generateRoomCode();
+        const playerName = sanitizeName(msg.name, "jboy Ozzy");
+        const qRoom: QuizRoom = {
+          code,
+          phase: "LOBBY",
+          players: new Map(),
+          sockets: new Map(),
+          questions: [],
+          questionIndex: 0,
+          timeRemaining: 0,
+          revealTimer: 0,
+        };
+        qRoom.players.set(session.clientId, {
+          id: session.clientId,
+          name: playerName,
+          score: 0,
+          streak: 0,
+          answeredIndex: null,
+          lastPointsEarned: 0,
+          isHost: true,
+        });
+        qRoom.sockets.set(session.clientId, ws);
+        quizRooms.set(code, qRoom);
+        session.quizCode = code;
+        sendJson(ws, {
+          type: "quiz:joined",
+          clientId: session.clientId,
+          quizRoom: serializeQuizRoom(qRoom),
+        });
+        return;
+      }
+
+      if (type === "quiz:join") {
+        const rawCode = typeof msg.code === "string" ? msg.code.trim().toUpperCase() : "";
+        const target = quizRooms.get(rawCode);
+        if (!target) {
+          sendJson(ws, { type: "error", message: `Aucun salon Quiz trouvé avec le code « ${rawCode} ».` });
+          return;
+        }
+        if (session.quizCode) {
+          removeClientFromQuiz(session.clientId, session.quizCode);
+          session.quizCode = null;
+        }
+        const playerName = sanitizeName(msg.name, "Joueur");
+        target.players.set(session.clientId, {
+          id: session.clientId,
+          name: playerName,
+          score: 0,
+          streak: 0,
+          answeredIndex: null,
+          lastPointsEarned: 0,
+          isHost: false,
+        });
+        target.sockets.set(session.clientId, ws);
+        session.quizCode = target.code;
+        sendJson(ws, {
+          type: "quiz:joined",
+          clientId: session.clientId,
+          quizRoom: serializeQuizRoom(target),
+        });
+        broadcastQuizRoom(target);
+        return;
+      }
+
+      if (type === "quiz:leave") {
+        if (session.quizCode) {
+          removeClientFromQuiz(session.clientId, session.quizCode);
+          session.quizCode = null;
+        }
+        sendJson(ws, { type: "quiz:left" });
+        return;
+      }
+
+      if (type === "quiz:start" && session.quizCode) {
+        const qRoom = quizRooms.get(session.quizCode);
+        if (!qRoom) return;
+        const me = qRoom.players.get(session.clientId);
+        if (!me?.isHost) return;
+
+        const count = [8, 12, 16].includes(Number(msg.count)) ? Number(msg.count) : 12;
+        qRoom.questions = pickProgressiveQuizSet(count);
+        qRoom.questionIndex = 0;
+        qRoom.phase = "QUESTION";
+        qRoom.timeRemaining = getTierTimeLimitSec(qRoom.questions[0].tier);
+        qRoom.revealTimer = 0;
+        for (const p of qRoom.players.values()) {
+          p.score = 0;
+          p.streak = 0;
+          p.answeredIndex = null;
+          p.lastPointsEarned = 0;
+        }
+        broadcastQuizRoom(qRoom);
+        return;
+      }
+
+      if (type === "quiz:answer" && session.quizCode) {
+        const qRoom = quizRooms.get(session.quizCode);
+        if (!qRoom || qRoom.phase !== "QUESTION") return;
+        const p = qRoom.players.get(session.clientId);
+        if (!p || p.answeredIndex !== null) return;
+        const optIdx = Number(msg.optionIndex);
+        if (![0, 1, 2, 3].includes(optIdx)) return;
+
+        const q = qRoom.questions[qRoom.questionIndex];
+        p.answeredIndex = optIdx;
+        if (optIdx === q.correctIndex) {
+          p.streak += 1;
+          const speedBonus = Math.round(qRoom.timeRemaining * 12);
+          const streakBonus = Math.min(3, p.streak - 1) * 40;
+          const pts = 100 * q.tier + speedBonus + streakBonus;
+          p.score += pts;
+          p.lastPointsEarned = pts;
+        } else {
+          p.streak = 0;
+          p.lastPointsEarned = 0;
+        }
+
+        const everyoneAnswered = Array.from(qRoom.players.values()).every(
+          (pl) => pl.answeredIndex !== null
+        );
+        if (everyoneAnswered) {
+          qRoom.phase = "REVEAL";
+          qRoom.revealTimer = 3.0;
+        }
+        broadcastQuizRoom(qRoom);
+        return;
+      }
+
+      if (!session.roomCode) return;
+      const room = rooms.get(session.roomCode);
+      if (!room) return;
+      const member = room.members.get(session.clientId);
+      if (!member) return;
+
+      if (type === "room:switch_team") {
+        if (room.gameState && room.gameState.phase !== "LOBBY" && room.gameState.phase !== "FINISHED") {
+          return;
+        }
+        const requested = msg.team;
+        const maxPerTeam = maxPlayersPerTeam(room.mode);
+
+        if (requested === "blue" || requested === "red") {
+          const count = Array.from(room.members.values()).filter(
+            (m) => m.team === requested && m.id !== member.id
+          ).length;
+          if (count >= maxPerTeam) {
+            sendJson(ws, { type: "error", message: "Cette équipe est déjà complète." });
+            return;
+          }
+          member.team = requested;
+          member.ready = true;
+        } else {
+          member.team = "spectator";
+          member.ready = false;
+        }
+
+        broadcastRoom(room, {
+          type: "room:snapshot",
+          room: serializeRoomSnapshot(room),
+        });
+        return;
+      }
+
+      if (type === "room:update_settings") {
+        if (!member.isHost) return;
+        if (room.gameState && room.gameState.phase !== "LOBBY" && room.gameState.phase !== "FINISHED") {
+          return;
+        }
+        if (msg.mode === "1v1" || msg.mode === "2v2" || msg.mode === "3v3") {
+          room.mode = msg.mode;
+        }
+        if (typeof msg.withGoalies === "boolean") room.withGoalies = msg.withGoalies;
+        if (typeof msg.powerUpsEnabled === "boolean") room.powerUpsEnabled = msg.powerUpsEnabled;
+        if (msg.tieBreaker === "penalties" || msg.tieBreaker === "golden_goal") {
+          room.tieBreaker = msg.tieBreaker;
+        }
+        if (msg.appearance && typeof msg.appearance === "object") {
+          const ap = msg.appearance as Record<string, unknown>;
+          if (ap.stadium) room.appearance.stadium = sanitizeStadium(ap.stadium);
+          if (ap.blueColor) room.appearance.blueColor = sanitizeColor(ap.blueColor, room.appearance.blueColor);
+          if (ap.redColor) room.appearance.redColor = sanitizeColor(ap.redColor, room.appearance.redColor);
+        }
+        if ([90, 120, 180].includes(Number(msg.durationSec))) {
+          room.durationSec = Number(msg.durationSec);
+        }
+        broadcastRoom(room, {
+          type: "room:snapshot",
+          room: serializeRoomSnapshot(room),
+        });
+        return;
+      }
+
+      if (type === "room:start") {
+        if (!member.isHost) return;
+        const fillBots = msg.fillBots !== false;
+        const players = buildMatchPlayersForRoom(room, fillBots);
+        const blueCount = players.filter((p) => p.team === "blue").length;
+        const redCount = players.filter((p) => p.team === "red").length;
+
+        if (blueCount === 0 || redCount === 0) {
+          sendJson(ws, {
+            type: "error",
+            message: "Il faut au moins un joueur dans chaque équipe (ou activez les coéquipiers IA).",
+          });
+          return;
+        }
+
+        room.recordedFinish = false;
+        room.gameState = createMatchState({
+          mode: room.mode,
+          withGoalies: room.withGoalies,
+          powerUpsEnabled: room.powerUpsEnabled,
+          tieBreaker: room.tieBreaker,
+          appearance: room.appearance,
+          durationSec: room.durationSec,
+          players,
+        });
+
+        broadcastRoom(room, {
+          type: "room:snapshot",
+          room: serializeRoomSnapshot(room),
+        });
+        return;
+      }
+
+      if (type === "room:rematch") {
+        if (!member.isHost) return;
+        room.gameState = null;
+        room.recordedFinish = false;
+        broadcastRoom(room, {
+          type: "room:snapshot",
+          room: serializeRoomSnapshot(room),
+        });
+        return;
+      }
+
+      if (type === "game:input") {
+        const sanitized = sanitizeInput(msg.input);
+        room.inputs[session.clientId] = sanitized;
+
+        const wantSwitch = Boolean(sanitized.switchPressed) && !room.prevSwitch[session.clientId];
+        room.prevSwitch[session.clientId] = Boolean(sanitized.switchPressed);
+        if (wantSwitch && room.gameState && room.gameState.phase === "PLAYING") {
+          switchControlledPlayer(room.gameState, session.clientId);
+        }
+        return;
+      }
+
+      if (type === "chat:send") {
+        const text = typeof msg.text === "string" ? msg.text.replace(/[<>]/g, "").trim().slice(0, 120) : "";
+        if (!text) return;
+        const entry: ChatEntry = {
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          senderName: member.name,
+          senderTeam: member.team,
+          text,
+          timestamp: Date.now(),
+          isReaction: Boolean(msg.isReaction),
+        };
+        room.chat.push(entry);
+        if (room.chat.length > 60) {
+          room.chat = room.chat.slice(-60);
+        }
+        broadcastRoom(room, {
+          type: "chat:new",
+          entry,
+        });
       }
     });
 
-    clientWs.on("close", () => {
-      isClosed = true;
-      if (liveSession) {
-        try {
-          liveSession.close();
-        } catch {
-          // Ignore close errors
-        }
-        liveSession = null;
+    ws.on("close", () => {
+      const session = socketToClient.get(ws);
+      if (session?.roomCode) {
+        removeClientFromRoom(session.clientId, session.roomCode);
       }
+      if (session?.quizCode) {
+        removeClientFromQuiz(session.clientId, session.quizCode);
+      }
+      socketToClient.delete(ws);
     });
   });
 
-  // Vite dev middleware or static production serving
+  // Quiz Duel 250ms tick loop
+  setInterval(() => {
+    for (const qRoom of quizRooms.values()) {
+      if (qRoom.phase === "QUESTION") {
+        const prevSec = Math.ceil(qRoom.timeRemaining);
+        qRoom.timeRemaining = Math.max(0, qRoom.timeRemaining - 0.25);
+        if (qRoom.timeRemaining <= 0) {
+          for (const p of qRoom.players.values()) {
+            if (p.answeredIndex === null) {
+              p.streak = 0;
+              p.lastPointsEarned = 0;
+            }
+          }
+          qRoom.phase = "REVEAL";
+          qRoom.revealTimer = 3.2;
+          broadcastQuizRoom(qRoom);
+        } else if (Math.ceil(qRoom.timeRemaining) !== prevSec) {
+          broadcastQuizRoom(qRoom);
+        }
+      } else if (qRoom.phase === "REVEAL") {
+        qRoom.revealTimer -= 0.25;
+        if (qRoom.revealTimer <= 0) {
+          if (qRoom.questionIndex + 1 >= qRoom.questions.length) {
+            qRoom.phase = "FINISHED";
+            broadcastQuizRoom(qRoom);
+          } else {
+            qRoom.questionIndex += 1;
+            const nextQ = qRoom.questions[qRoom.questionIndex];
+            qRoom.phase = "QUESTION";
+            qRoom.timeRemaining = getTierTimeLimitSec(nextQ.tier);
+            for (const p of qRoom.players.values()) {
+              p.answeredIndex = null;
+              p.lastPointsEarned = 0;
+            }
+            broadcastQuizRoom(qRoom);
+          }
+        }
+      }
+    }
+  }, 250);
+
+  setInterval(() => {
+    for (const room of rooms.values()) {
+      const state = room.gameState;
+      if (!state) continue;
+      if (state.phase === "LOBBY" || state.phase === "FINISHED") continue;
+
+      stepGameState(state, room.inputs, "pro", 1 / 60);
+
+      if ((state.phase as string) === "FINISHED") {
+        recordMatchToLeaderboard(room);
+      }
+
+      broadcastRoom(room, {
+        type: "game:state",
+        state,
+      });
+    }
+  }, 1000 / 60);
+
   if (process.env.NODE_ENV !== "production") {
     const { createServer: createViteServer } = await import("vite");
     const vite = await createViteServer({
@@ -884,7 +1007,7 @@ async function startServer() {
   }
 
   server.listen(PORT, "0.0.0.0", () => {
-    console.log(`Server listening on http://0.0.0.0:${PORT}`);
+    console.log(`Stade Duel server listening on http://0.0.0.0:${PORT}`);
   });
 }
 

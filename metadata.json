@@ -1,6 +1,6 @@
 {
-  "name": "OzzyLive — Traduction Audio & Sous-titres",
-  "description": "Application mobile de traduction audio en temps réel, sous-titrage automatique en direct et animation photo-vidéo par jboy Ozzy.",
-  "requestFramePermissions": ["microphone"],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+  "name": "Stade Duel — Football Multijoueur",
+  "description": "Jeu de football arcade multijoueur en temps réel 1v1 et 2v2 avec matchs contre l'IA, duel local et classement en direct par jboy Ozzy.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
 }

@@ -24,14 +24,14 @@ export default defineConfig(() => {
         ],
         manifest: {
           id: '/',
-          name: 'OzzyLive — Traduction Audio & Sous-titres',
-          short_name: 'OzzyLive',
+          name: 'Stade Duel — Football Multijoueur',
+          short_name: 'Stade Duel',
           description:
-            'Application mobile de traduction audio, sous-titrage automatique et lecture en arrière-plan par jboy Ozzy.',
-          theme_color: '#0F172A',
-          background_color: '#F7F8FA',
+            'Jeu de football arcade multijoueur en temps réel 1v1 et 2v2 par jboy Ozzy.',
+          theme_color: '#0B1118',
+          background_color: '#0B1118',
           display: 'standalone',
-          orientation: 'portrait-primary',
+          orientation: 'any',
           start_url: '/',
           scope: '/',
           lang: 'fr',
@@ -55,44 +55,12 @@ export default defineConfig(() => {
               purpose: 'maskable',
             },
           ],
-          share_target: {
-            action: '/share-audio',
-            method: 'POST',
-            enctype: 'multipart/form-data',
-            params: {
-              title: 'title',
-              text: 'text',
-              files: [
-                {
-                  name: 'audio',
-                  accept: [
-                    'audio/*',
-                    'video/mp4',
-                    'video/webm',
-                    'application/ogg',
-                    '.opus',
-                    '.ogg',
-                    '.oga',
-                    '.m4a',
-                    '.mp3',
-                    '.wav',
-                    '.aac',
-                    '.amr',
-                    '.3gp',
-                    '.mp4',
-                    '.webm',
-                  ],
-                },
-              ],
-            },
-          },
         },
         injectManifest: {
           globPatterns: ['**/*.{js,css,html,ico,png,svg,jpg,woff,woff2}'],
         },
         devOptions: {
-          enabled: true,
-          type: 'module',
+          enabled: false,
         },
       }),
       // Copies src/assets into dist/ so root-relative URLs like
@@ -120,10 +88,7 @@ export default defineConfig(() => {
       },
     },
     server: {
-      // HMR is disabled in AI Studio via DISABLE_HMR env var.
-      // Do not modify—file watching is disabled to prevent flickering during agent edits.
       hmr: process.env.DISABLE_HMR !== 'true',
-      // Disable file watching when DISABLE_HMR is true to save CPU during agent edits.
       watch: process.env.DISABLE_HMR === 'true' ? null : {},
     },
   };
